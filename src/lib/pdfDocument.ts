@@ -105,13 +105,43 @@ export async function buildDocumentHtml(
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
   const css = katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '';
-  const body = await buildDocumentBodyHtml(markdown, template, lang);
+  // Render Mermaid diagrams to SVG data URLs so the preview matches the PDF.
+  const withDiagrams = await replaceMermaidBlocks(markdown);
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   return `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>${css}<style>${buildDocumentCss(template)}</style></head><body>${body}</body></html>`;
 }
 
 /** Turn a title into a safe file name. */
 export function documentFilename(title: string, ext = 'pdf'): string {
   return `${(title || 'document').replace(/\s+/g, '-').replace(/[^\w.-]+/g, '').replace(/^-+|-+$/g, '') || 'document'}.${ext}`;
+}
+
+/**
+ * Resolve the KaTeX stylesheet URL for the current document.
+ *
+ * KaTeX ships its CSS as a Vite asset; importing it with `?url` gives the
+ * built URL. Returns undefined when the import fails (math then renders as
+ * plain text rather than breaking the document).
+ */
+export async function loadKatexCssUrl(): Promise<string | undefined> {
+  try {
+    return new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive a document title from its content when the user leaves the title
+ * blank: the first markdown heading, then the first non-empty line, truncated
+ * to a readable length.
+ */
+export function deriveTitle(markdown: string, fallback = 'Document'): string {
+  const text = (markdown || '').trim();
+  if (!text) return fallback;
+  const heading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '').replace(/[#*_`>[\]]/g, '').trim();
+  return candidate ? candidate.slice(0, 80) : fallback;
 }
 
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
@@ -184,38 +214,77 @@ export async function downloadPdf(
   lang = 'en',
 ): Promise<void> {
   const withDiagrams = await replaceMermaidBlocks(markdown);
-  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   const css = buildDocumentCss(template);
   const pageWidthPx = PAGE_WIDTH_PX[template.page];
 
-  const container = document.createElement('div');
-  container.style.cssText =
-    `position:fixed;left:-99999px;top:0;width:${pageWidthPx}px;` +
-    `padding:${template.margin}mm;background:#fff;color:#1a1a1a;`;
-  container.innerHTML = `<style>${css}</style>${body}`;
-  document.body.appendChild(container);
+  // KaTeX CSS is required for math formulas to render. Load it as a URL and
+  // inject a <link> into the capture document so html2canvas sees the styles.
+  let katexCssUrl: string | undefined;
+  try {
+    katexCssUrl = new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch { /* math renders as plain text without the stylesheet */ }
+
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
+
+  // Capture inside an isolated same-origin iframe. The app shell's global
+  // stylesheet uses oklch() colors, which html2canvas 1.x cannot parse
+  // ("Attempting to parse an unsupported color function oklch") and the
+  // stylesheet would otherwise leak into the PDF's computed styles. The
+  // iframe document carries only the document's own CSS.
+  const html = `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8">`
+    + (katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '')
+    + `<style>${css}</style></head><body>${body}</body></html>`;
+
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.tabIndex = -1;
+  iframe.style.cssText = 'position:fixed;left:-99999px;top:0;width:' + pageWidthPx + 'px;border:0;';
+  document.body.appendChild(iframe);
 
   try {
+    await new Promise<void>((resolve, reject) => {
+      iframe.onload = () => resolve();
+      iframe.onerror = () => reject(new Error('capture frame failed to load'));
+      iframe.srcdoc = html;
+    });
+
     const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
       import('html2canvas'),
       import('jspdf'),
     ]);
 
-    // Wait for any images (uploaded or diagram) to finish loading.
-    await Promise.all(
-      [...container.querySelectorAll('img')].map(img =>
-        img.complete
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error('capture frame unavailable');
+    const container = doc.body;
+
+    // Wait for the stylesheet (if any) and any images to finish loading.
+    await Promise.all([
+      ...(katexCssUrl ? [new Promise<void>(res => {
+        const links = [...container.querySelectorAll('link')];
+        if (!links.length) { res(); return; }
+        let remaining = links.length;
+        const done = () => { if (--remaining <= 0) res(); };
+        links.forEach(l => {
+          if (l.sheet) { done(); return; }
+          l.addEventListener('load', done, { once: true });
+          l.addEventListener('error', done, { once: true });
+        });
+      })] : []),
+      ...[...container.querySelectorAll('img')].map(img =>
+        img.complete && (img as HTMLImageElement).naturalWidth > 0
           ? Promise.resolve()
           : new Promise<void>(res => { img.addEventListener('load', () => res(), { once: true }); img.addEventListener('error', () => res(), { once: true }); }),
       ),
-    );
+    ]);
 
     const canvas = await html2canvas(container, {
-      scale: 2,
+      scale: 3,
       useCORS: true,
       allowTaint: false,
       backgroundColor: '#ffffff',
       logging: false,
+      windowWidth: container.scrollWidth,
+      windowHeight: container.scrollHeight,
     });
 
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: template.page });
@@ -223,21 +292,87 @@ export async function downloadPdf(
     const pdfHeight = pdf.internal.pageSize.getHeight();
     const imgWidth = pdfWidth;
     const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
 
-    let heightLeft = imgHeight;
-    let position = 0;
-    pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-    heightLeft -= pdfHeight;
-    while (heightLeft > 0) {
-      pdf.addPage();
-      position = heightLeft - imgHeight;
-      pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-      heightLeft -= pdfHeight;
+    // PNG is lossless — text stays sharp with no JPEG compression artifacts.
+    // File size is larger, but for a document PDF that's an acceptable trade
+    // for readable, crisp text at any zoom level.
+    const dataUrl = canvas.toDataURL('image/png');
+
+    // Smart page breaks: instead of slicing the canvas at exact page-height
+    // intervals (which cuts through tables, equations and paragraphs), scan
+    // the rendered element positions and prefer to break at content boundaries.
+    //
+    // COORDINATE SYSTEM (fixed):
+    //   - childOffsets are measured in CSS pixels via getBoundingClientRect().
+    //   - canvas.width = container.offsetWidth * scale (scale=3), i.e. scaled
+    //     bitmap pixels. Mixing these two systems caused page boundaries to
+    //     be calculated 3× too small, producing gaps and duplicated content.
+    //   - We convert CSS pixels → mm using pdfWidth / container.offsetWidth,
+    //     keeping everything in one consistent coordinate system.
+    //
+    // ALGORITHM:
+    //   - Each page shows document content from pageStart to pageEnd (mm).
+    //   - The full-canvas image is placed at Y = -pageStart, so the visible
+    //     window is exactly [pageStart, pageEnd].
+    //   - pageStart advances cumulatively to pageEnd → no gaps, no overlap.
+    //   - Smart break: if a content boundary falls in (pageStart, pageEnd]
+    //     and is > 60% of the page span, break there to keep elements together.
+    const bodyContainer = (container.querySelector('.body') || container) as HTMLElement;
+    const childOffsets: number[] = [];
+    const containerRect = bodyContainer.getBoundingClientRect();
+    const children = Array.from(bodyContainer.children) as HTMLElement[];
+    for (const child of children) {
+      const rect = child.getBoundingClientRect();
+      childOffsets.push(rect.top - containerRect.top);
+    }
+
+    // CSS pixel → mm. container.offsetWidth is in CSS pixels (same system as
+    // getBoundingClientRect), so this conversion is consistent.
+    const cssToMm = pdfWidth / container.offsetWidth;
+    const childOffsetsMm = childOffsets.map(v => v * cssToMm);
+
+    let pageStart = 0;
+    let pageNumber = 1;
+
+    const addPageWithImage = (yOffset: number) => {
+      // Each page beyond the first needs an explicit new page — jsPDF does
+      // not auto-paginate when an image is placed at a negative Y offset.
+      if (pageNumber > 1) pdf.addPage();
+      pdf.addImage(dataUrl, 'PNG', 0, yOffset, imgWidth, imgHeight);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(150, 150, 150);
+      pdf.text(String(pageNumber), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
+    };
+
+    while (pageStart < imgHeight - 0.01) {
+      let pageEnd = Math.min(pageStart + pdfHeight, imgHeight);
+
+      // Find the largest content boundary in (pageStart, pageEnd].
+      let bestBreak = 0;
+      for (const offset of childOffsetsMm) {
+        if (offset > pageStart && offset <= pageEnd && offset > bestBreak) {
+          bestBreak = offset;
+        }
+      }
+
+      // Only shift the break if the boundary is past 60% of the page span —
+      // otherwise the empty space at the bottom is too large.
+      const contentSpan = pageEnd - pageStart;
+      if (bestBreak > 0 && (bestBreak - pageStart) > contentSpan * 0.6) {
+        pageEnd = bestBreak;
+      }
+
+      // Place the full-canvas image so the visible window is [pageStart, pageEnd].
+      // Y = -pageStart shifts the document top off-screen above, making
+      // document position pageStart align with the page top (Y=0).
+      addPageWithImage(-pageStart);
+      pageNumber++;
+      pageStart = pageEnd;
     }
     pdf.save(filename);
   } finally {
-    container.remove();
+    iframe.remove();
   }
 }
 

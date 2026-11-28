@@ -2,15 +2,90 @@ import { createElement } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
+import rehypeRaw from 'rehype-raw';
+import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import type { Message } from '../types';
 import { normalizeMathDelimiters } from './markdown';
-import { safeHref } from './url';
+import { safeHref, safeImgSrc } from './url';
 
 type ExportMessage = Pick<Message, 'role' | 'content' | 'model_name' | 'model'>;
 
 export function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
+
+/**
+ * URL transform for react-markdown.
+ *
+ * The default transform only allows `http:`/`https:`/`mailto:`/`tel:`/`ftp:`
+ * and strips everything else — including `data:` image URLs, which is how
+ * images are inserted into documents (uploads, rendered diagrams). Allowing
+ * `data:` here is safe because `rehype-sanitize` (below) still strips
+ * `javascript:` URLs and event handlers, and `safeImgSrc` re-checks every
+ * rendered `<img src>`.
+ */
+const SAFE_URL_PROTOCOL = /^(?:(?:https?|mailto|tel|ftp|data):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i;
+
+export function pdfUrlTransform(value: string): string {
+  const colon = value.indexOf(':');
+  const questionMark = value.indexOf('?');
+  const numberSign = value.indexOf('#');
+  const slash = value.indexOf('/');
+  if (
+    colon === -1 ||
+    (slash !== -1 && colon > slash) ||
+    (questionMark !== -1 && colon > questionMark) ||
+    (numberSign !== -1 && colon > numberSign) ||
+    SAFE_URL_PROTOCOL.test(value.slice(0, colon))
+  ) {
+    return value;
+  }
+  return '';
+}
+
+/**
+ * Sanitization schema for pasted/model HTML.
+ *
+ * The default schema already allow-lists the structural tags users paste from
+ * ChatGPT/web (p, div, b, strong, em, ul, ol, li, table, h1-h6, blockquote,
+ * code, pre, a, img, br, hr, …) and strips scripts, handlers and unsafe
+ * protocols. We widen `src` to also accept `data:` so inline images survive —
+ * `safeImgSrc` re-validates the final value on render.
+ */
+const SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    src: ['http', 'https', 'data'],
+  },
+  // Allow inline style attributes so sanitized typography (font-size, color,
+  // etc.) from pasted HTML survives. The paste handler (sanitizeHtmlStyles)
+  // pre-cleans all style values; this schema entry prevents rehype-sanitize
+  // from stripping the attribute entirely. Styles are also re-validated here
+  // as defense-in-depth: only allow-listed CSS properties pass.
+  attributes: {
+    ...defaultSchema.attributes,
+    '*': [...(defaultSchema.attributes?.['*'] || []), 'style'],
+  },
+  style: {
+    'font-family': true,
+    'font-size': true,
+    'font-weight': true,
+    'font-style': true,
+    'color': true,
+    'background-color': true,
+    'text-align': true,
+    'vertical-align': true,
+    'line-height': true,
+    'margin': true,
+    'padding': true,
+    'border': true,
+    'text-decoration': true,
+    'white-space': true,
+    'width': true,
+    'max-width': true,
+  },
+};
 
 const PRINT_CSS = `
 @page { size: A4; margin: 16mm 14mm; }
@@ -40,22 +115,234 @@ hr { border: 0; border-top: 1px solid #ccc; margin: 10pt 0; }
 .katex-display { margin: 8pt 0; overflow: hidden; }
 `;
 
+/**
+ * Extract every `$…$` / `$$…$$` math segment from text, replacing each with a
+ * unique placeholder token. Returns the rewritten text plus the segments.
+ *
+ * remark-math only processes math inside markdown text nodes — math embedded
+ * in raw HTML (ChatGPT/web copy like `<p>The root is $x=2$</p>`) is never seen
+ * by it and renders as literal `$x=2$`. Extracting before the markdown pipeline
+ * and substituting rendered KaTeX HTML afterwards makes math work everywhere:
+ * markdown, HTML, or plain text.
+ *
+ * Fenced code blocks and inline code spans are masked so code containing `$`
+ * is never mistaken for math (matching remark-math's own behaviour).
+ */
+export interface ExtractedMathSegment {
+  display: boolean;
+  tex: string;
+}
+
+export function extractMathSegments(
+  text: string,
+  token: string,
+): { text: string; segments: ExtractedMathSegment[] } {
+  const segments: ExtractedMathSegment[] = [];
+
+  // Mask fenced code blocks first so math inside them is never extracted.
+  const fences: string[] = [];
+  const masked = text.replace(/(```|~~~)([\s\S]*?)\1/g, (m) => {
+    fences.push(m);
+    return `@@PDFF${fences.length - 1}@@`;
+  });
+
+  // Split on inline code spans (same masking approach as normalizeMathDelimiters).
+  const parts = masked.split(/(`+[^`]*?`+)/g);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2 === 1) { out.push(part); continue; }
+    let p = part;
+    // Display math $$…$$ (may span lines).
+    p = p.replace(/(?<!\\)\$\$([\s\S]+?)\$\$/g, (_m, inner: string) => {
+      const idx = segments.length;
+      segments.push({ display: true, tex: inner.trim() });
+      return `${token}_${idx}`;
+    });
+    // Inline math $…$ (no leading/trailing space, not escaped, single line).
+    p = p.replace(/(?<!\\)\$(?=\S)([^$\n]+?)(?<=\S)\$/g, (_m, inner: string) => {
+      const idx = segments.length;
+      segments.push({ display: false, tex: inner.trim() });
+      return `${token}_${idx}`;
+    });
+    out.push(p);
+  }
+
+  let result = out.join('');
+  // Restore fenced code blocks.
+  result = result.replace(/@@PDFF(\d+)@@/g, (_m, i: string) => fences[Number(i)]);
+  return { text: result, segments };
+}
+
+/**
+ * Extract every markdown image `![alt](src)` from text, replacing each with a
+ * unique placeholder token. Returns the rewritten text plus the segments.
+ *
+ * CommonMark HTML blocks (e.g. `<p>text</p>`) consume all following lines
+ * until a blank line, so markdown images, tables and other constructs placed
+ * right after pasted HTML render as literal text. Pre-extracting images and
+ * substituting proper `<img>` tags afterwards makes them render everywhere.
+ *
+ * Fenced code blocks and inline code spans are masked (same as math).
+ */
+export interface ExtractedImageSegment {
+  alt: string;
+  src: string;
+}
+
+export function extractImageSegments(
+  text: string,
+  token: string,
+): { text: string; segments: ExtractedImageSegment[] } {
+  const segments: ExtractedImageSegment[] = [];
+
+  // Mask fenced code blocks.
+  const fences: string[] = [];
+  const masked = text.replace(/(```|~~~)([\s\S]*?)\1/g, (m) => {
+    fences.push(m);
+    return `@@PDFF${fences.length - 1}@@`;
+  });
+
+  // Split on inline code spans.
+  const parts = masked.split(/(`+[^`]*?`+)/g);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2 === 1) { out.push(part); continue; }
+    // Markdown image ![alt](src) — src may contain data: URLs.
+    const p = part.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt: string, src: string) => {
+      const idx = segments.length;
+      segments.push({ alt, src });
+      return `${token}_${idx}`;
+    });
+    out.push(p);
+  }
+
+  let result = out.join('');
+  result = result.replace(/@@PDFF(\d+)@@/g, (_m, i: string) => fences[Number(i)]);
+  return { text: result, segments };
+}
+
+/**
+ * Insert a blank line after HTML block elements so that markdown content
+ * (tables, lists, images, etc.) following pasted HTML is not swallowed by
+ * the HTML block. CommonMark HTML blocks continue until a blank line; without
+ * this, everything after `<p>…</p>` on the next line is treated as raw HTML.
+ */
+export function ensureHtmlBlockBreaks(text: string): string {
+  // After a line that closes a block-level HTML tag, insert a blank line if
+  // the next line is not already blank and is not itself HTML.
+  const blockClose = /<\/(?:p|div|h[1-6]|ul|ol|li|table|tr|td|th|blockquote|pre|section|article|header|footer|figure|figcaption|br|hr)\s*>/i;
+  const lines = text.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    out.push(lines[i]);
+    const next = lines[i + 1];
+    if (next !== undefined && blockClose.test(lines[i]) && next.trim() !== '' && !/^\s*</.test(next)) {
+      out.push('');
+    }
+  }
+  return out.join('\n');
+}
+
+/**
+ * Pre-sanitize pasted HTML before the markdown pipeline:
+ *   - Strip <style> tag content entirely (CSS text becomes document text
+ *     if only the tag is removed — the content must be removed too).
+ *   - Sanitize all inline style attributes to the safe allow-list.
+ *   - Strip <form>, <input>, <button>, <select>, <textarea> elements that
+ *     could be used for UI-redressing or data exfiltration.
+ *
+ * rehype-sanitize handles tag-level stripping (script, iframe, on* handlers),
+ * but it does not validate CSS values inside style attributes — only property
+ * names. This pre-processing ensures dangerous CSS values are removed before
+ * the pipeline ever sees them.
+ */
+function preSanitizeHtml(html: string): string {
+  return html
+    // Remove <style> tag AND its content entirely.
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    // Remove form-related elements entirely.
+    .replace(/<\/?(?:form|input|button|select|textarea|option)\b[^>]*>/gi, '')
+    // Sanitize inline style attributes.
+    .replace(/style\s*=\s*("([^"]*)"|'([^']*)')/gi, (_m, _full, d: string | undefined, s: string | undefined) => {
+      const raw = d !== undefined ? d : s || '';
+      const parts = raw.split(';');
+      const safe: string[] = [];
+      for (const part of parts) {
+        const ci = part.indexOf(':');
+        if (ci === -1) continue;
+        const prop = part.slice(0, ci).trim().toLowerCase();
+        const val = part.slice(ci + 1).trim();
+        if (!/^(?:font-family|font-size|font-weight|font-style|color|background-color|text-align|vertical-align|line-height|margin|padding|border|text-decoration|white-space|width|max-width)$/.test(prop)) continue;
+        if (!val || /url\s*\(/i.test(val) || /expression\s*\(/i.test(val) || /@import/i.test(val) || /!important/i.test(val) || /var\s*\(/i.test(val) || /javascript:/i.test(val) || /data:/i.test(val) || /\\/.test(val) || val.includes(';')) continue;
+        safe.push(`${prop}: ${val}`);
+      }
+      return safe.length ? `style="${safe.join('; ')}"` : '';
+    });
+}
+
 export async function renderMarkdownToHtml(markdown: string): Promise<string> {
   // Only the server renderer and KaTeX are loaded on demand; the rest is already in the app bundle.
-  const [{ renderToStaticMarkup }, { default: rehypeKatex }] = await Promise.all([import('react-dom/server'), import('rehype-katex')]);
-  return renderToStaticMarkup(
+  const [{ renderToStaticMarkup }, { default: rehypeKatex }, { default: katex }] = await Promise.all([
+    import('react-dom/server'),
+    import('rehype-katex'),
+    import('katex'),
+  ]);
+
+  // Unique per-render tokens so placeholders never collide with user text.
+  const mathToken = `M${Math.random().toString(36).slice(2, 8)}`;
+  const imgToken = `I${Math.random().toString(36).slice(2, 8)}`;
+
+  // Ensure HTML blocks (from ChatGPT/web paste) don't swallow subsequent
+  // markdown content (tables, images, lists) by inserting blank lines after
+  // block-level closing tags.
+  const withBreaks = ensureHtmlBlockBreaks(markdown);
+  const preSanitized = preSanitizeHtml(withBreaks);
+  const normalized = normalizeMathDelimiters(preSanitized);
+  const mathResult = extractMathSegments(normalized, mathToken);
+  const imgResult = extractImageSegments(mathResult.text, imgToken);
+  const { text: withPlaceholders } = imgResult;
+  const segments = mathResult.segments;
+  const images = imgResult.segments;
+
+  const html = renderToStaticMarkup(
     createElement(ReactMarkdown, {
       remarkPlugins: [remarkGfm, remarkMath],
-      rehypePlugins: [[rehypeKatex, { strict: false, errorColor: '#c62828' }]],
+      // rehype-raw parses pasted HTML (ChatGPT/web copy) so formatting survives;
+      // rehype-sanitize strips scripts, handlers and unsafe URLs; rehype-katex
+      // renders any math left in markdown text (extracted math is substituted
+      // below). Order matters: raw → sanitize → katex.
+      rehypePlugins: [rehypeRaw, [rehypeSanitize, SANITIZE_SCHEMA], [rehypeKatex, { strict: false, errorColor: '#c62828' }]],
+      urlTransform: pdfUrlTransform,
       components: {
         a: ({ href, children }) => createElement('a', { href: safeHref(href) }, children),
         img: ({ src, alt }) => {
-          const safe = safeHref(src);
+          const safe = safeImgSrc(src);
           return safe ? createElement('img', { src: safe, alt: alt || '' }) : null;
         },
       },
-    }, normalizeMathDelimiters(markdown)),
+    }, withPlaceholders),
   );
+
+  // Substitute placeholders: math → KaTeX HTML, images → <img> tags.
+  let result = html;
+  if (segments.length) {
+    const mathRe = new RegExp(mathToken + "_(\\d+)", "g");
+    result = result.replace(mathRe, (_m, idx: string) => {
+      const seg = segments[Number(idx)];
+      return katex.renderToString(seg.tex, { displayMode: seg.display, throwOnError: false });
+    });
+  }
+  if (images.length) {
+    const imgRe = new RegExp(imgToken + "_(\\d+)", "g");
+    result = result.replace(imgRe, (_m, idx: string) => {
+      const img = images[Number(idx)];
+      const safe = safeImgSrc(img.src);
+      return safe ? `<img src="${safe}" alt="${img.alt.replace(/"/g, "&quot;")}" />` : '';
+    });
+  }
+  return result;
 }
 
 /** A self-contained, print-ready HTML document for a whole conversation. */

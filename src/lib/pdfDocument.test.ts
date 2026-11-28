@@ -3,6 +3,7 @@ import {
   buildDocumentHtml,
   buildDocumentCss,
   documentFilename,
+  deriveTitle,
   replaceMermaidBlocks,
   PAGE_WIDTH_PX,
   type PdfTemplate,
@@ -84,6 +85,31 @@ describe('PAGE_WIDTH_PX', () => {
   it('maps each page to a positive screen width', () => {
     expect(PAGE_WIDTH_PX.a4).toBeGreaterThan(0);
     expect(PAGE_WIDTH_PX.letter).toBeGreaterThan(0);
+  });
+});
+
+describe('deriveTitle', () => {
+  it('returns the fallback for empty content', () => {
+    expect(deriveTitle('', 'Doc')).toBe('Doc');
+    expect(deriveTitle('   ', 'Doc')).toBe('Doc');
+  });
+
+  it('uses the first markdown heading', () => {
+    expect(deriveTitle('# My Notes\n\nbody')).toBe('My Notes');
+    expect(deriveTitle('## Section Title\n\nbody')).toBe('Section Title');
+  });
+
+  it('falls back to the first non-empty line when there is no heading', () => {
+    expect(deriveTitle('Hello world\n\nmore')).toBe('Hello world');
+  });
+
+  it('strips markdown decoration from the derived title', () => {
+    expect(deriveTitle('# **Bold** Title')).toBe('Bold Title');
+  });
+
+  it('truncates very long titles', () => {
+    const long = 'x'.repeat(200);
+    expect(deriveTitle('# ' + long).length).toBeLessThanOrEqual(80);
   });
 });
 

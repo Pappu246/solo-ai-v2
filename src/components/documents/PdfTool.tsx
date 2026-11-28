@@ -3,11 +3,14 @@ import { Download, Printer, Sparkles, Trash2, FileDown, ImagePlus, Workflow } fr
 import { Button, Spinner, useToast } from '../ui';
 import { cn } from '../../lib/cn';
 import { useT, getLanguage } from '../../lib/i18n';
+import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
 import {
   buildDocumentHtml,
   downloadPdf,
   printDocument,
   documentFilename,
+  deriveTitle,
+  loadKatexCssUrl,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
@@ -19,7 +22,8 @@ const ACCENTS = ['#4f46e5', '#0ea5e9', '#059669', '#dc2626', '#7c3aed', '#b45309
 
 const SAMPLE = `# Meeting notes
 
-A short **markdown** document to show how the PDF generator handles formatting.
+A short **markdown** document to show how the PDF generator handles formatting —
+including **math**, tables, code and diagrams.
 
 ## Agenda
 
@@ -35,6 +39,14 @@ A short **markdown** document to show how the PDF generator handles formatting.
 | --- | --- | --- |
 | Migration | Priya | Done |
 | Launch | Arjun | In progress |
+
+## Math
+
+The energy–mass relation is $E = mc^2$, and the area of a circle is
+
+$$A = \\pi r^2$$
+
+## Code
 
 \`\`\`ts
 const total = items.reduce((sum, i) => sum + i.cost, 0);
@@ -75,6 +87,80 @@ export function PdfTool() {
     });
   };
 
+  // Paste handler: prefer the richest clipboard representation.
+  // ChatGPT / Claude / Gemini copy produces text/html with full formatting
+  // (headings, bold, lists, tables, math, inline styles). Plain text loses
+  // all of that. We extract the HTML body, sanitize inline CSS to a safe
+  // allow-list, and insert it; the markdown pipeline's rehype-raw +
+  // rehype-sanitize handle tag-level parsing and safety.
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+
+    // 1. Try text/html (richest source).
+    const html = cd.getData('text/html');
+    if (html && html.trim()) {
+      e.preventDefault();
+      // Strip <html>/<head>/<body> wrappers if present, keep inner content.
+      let body = html;
+      const bodyMatch = body.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      if (bodyMatch) body = bodyMatch[1];
+      // Remove <script>, <style>, <meta>, <link> tags entirely.
+      body = body
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<meta[^>]*>/gi, '')
+        .replace(/<link[^>]*>/gi, '');
+      // Sanitize inline style attributes: keep only allow-listed CSS
+      // properties with safe values (font-size, color, etc.), reject
+      // url(), expression(), @import, !important, CSS variables, etc.
+      body = sanitizeHtmlStyles(body);
+      insertAtCursor(body);
+      return;
+    }
+
+    // 2. Check for clipboard image items (image/png, image/jpeg, image/webp).
+    const imageItems = Array.from(cd.items || []).filter(
+      item => item.kind === 'file' && item.type.startsWith('image/'),
+    );
+    if (imageItems.length > 0) {
+      e.preventDefault();
+      const files = imageItems
+        .map(item => item.getAsFile())
+        .filter((f): f is File => f !== null);
+      const promises = files.map(file => addImageAsDataUrl(file, false));
+      Promise.all(promises).then(snippets => {
+        insertAtCursor(snippets.join('\n\n'));
+      });
+      return;
+    }
+
+    // 3. Fall back to plain text.
+    const plain = cd.getData('text/plain');
+    if (plain) {
+      e.preventDefault();
+      insertAtCursor(plain);
+    }
+  };
+
+  // Convert a clipboard image file to a markdown image snippet with a
+  // data URL. Used for clipboard image paste (screenshots, copied images).
+  const addImageAsDataUrl = (file: File, showToast: boolean): Promise<string> => {
+    return new Promise(resolve => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result);
+        const alt = file.name.split('[').join('').split(']').join('').replace(/\.[^.]+$/, '') || 'image';
+        resolve(`![${alt}](${dataUrl})`);
+      };
+      reader.onerror = () => {
+        if (showToast) toast({ title: tr('Could not read that image.'), tone: 'error' });
+        resolve('');
+      };
+      reader.readAsDataURL(file);
+    });
+  };
+
   const addImage = (file: File) => {
     if (!file.type.startsWith('image/')) {
       toast({ title: tr('Please choose an image file.'), tone: 'error' });
@@ -89,9 +175,13 @@ export function PdfTool() {
     reader.readAsDataURL(file);
   };
 
+  // When the title field is blank, derive one from the document content so the
+  // PDF is never titled "Untitled document".
+  const effectiveTitle = title.trim() || deriveTitle(text, 'Document');
+
   const template: PdfTemplate = useMemo(
-    () => ({ page, margin, font, accent, title, subtitle, footer }),
-    [page, margin, font, accent, title, subtitle, footer],
+    () => ({ page, margin, font, accent, title: effectiveTitle, subtitle, footer }),
+    [page, margin, font, accent, effectiveTitle, subtitle, footer],
   );
 
   const lang = getLanguage();
@@ -100,8 +190,9 @@ export function PdfTool() {
   useEffect(() => {
     let active = true;
     setLoading(true);
-    buildDocumentHtml(text, template, lang)
-      .then(html => { if (active) setPreview(html); })
+    loadKatexCssUrl()
+      .then(katexCssUrl => { if (!active) return; return buildDocumentHtml(text, template, lang, katexCssUrl); })
+      .then(html => { if (active) setPreview(html ?? ''); })
       .catch(() => { if (active) setPreview(''); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -111,7 +202,7 @@ export function PdfTool() {
     if (!text.trim()) { toast({ title: tr('Add some text first.'), tone: 'error' }); return; }
     setLoading(true);
     try {
-      await downloadPdf(text, template, documentFilename(title || 'document', 'pdf'), lang);
+      await downloadPdf(text, template, documentFilename(effectiveTitle, 'pdf'), lang);
       toast({ title: tr('PDF downloaded'), tone: 'success' });
     } catch {
       toast({ title: tr('Could not build the PDF. Try Print instead.'), tone: 'error' });
@@ -220,8 +311,9 @@ export function PdfTool() {
             ref={textareaRef}
             value={text}
             onChange={e => setText(e.target.value)}
+            onPaste={handlePaste}
             spellCheck={false}
-            placeholder={'# Your document\n\nWrite or paste text, markdown, an image, or a ```mermaid diagram…'}
+            placeholder={'# Your document\n\nWrite or paste anything — text, markdown, HTML (from ChatGPT/web), math like $E=mc^2$, images or a ```mermaid diagram…'}
             className="flex-1 min-h-0 w-full resize-none border-0 bg-transparent p-3.5 text-sm leading-relaxed focus:outline-none placeholder:text-fg-subtle"
           />
           <div className="flex items-center gap-2 border-t border-border p-2">
@@ -263,7 +355,7 @@ export function PdfTool() {
         <div className="flex flex-col min-h-0 border border-border rounded-lg bg-surface overflow-hidden">
           <div className="flex items-center gap-2 px-3 py-2 border-b border-border">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Preview')}</span>
-            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(title || 'document', 'pdf')}</span>
+            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(effectiveTitle, 'pdf')}</span>
           </div>
           <div className="flex-1 min-h-0 overflow-auto bg-fg-subtle/10 p-4">
             <div className="mx-auto w-full max-w-[210mm] rounded-md bg-white shadow-lg">
