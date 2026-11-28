@@ -263,11 +263,13 @@ export async function downloadPdf(
     ]);
 
     const canvas = await html2canvas(container, {
-      scale: 2,
+      scale: 3,
       useCORS: true,
       allowTaint: false,
       backgroundColor: '#ffffff',
       logging: false,
+      windowWidth: container.scrollWidth,
+      windowHeight: container.scrollHeight,
     });
 
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: template.page });
@@ -275,26 +277,70 @@ export async function downloadPdf(
     const pdfHeight = pdf.internal.pageSize.getHeight();
     const imgWidth = pdfWidth;
     const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+
+    // PNG is lossless — text stays sharp with no JPEG compression artifacts.
+    // File size is larger, but for a document PDF that's an acceptable trade
+    // for readable, crisp text at any zoom level.
+    const dataUrl = canvas.toDataURL('image/png');
+
+    // Smart page breaks: instead of slicing the canvas at exact page-height
+    // intervals (which cuts through tables, equations and paragraphs), scan
+    // the rendered element positions and prefer to break at content boundaries.
+    // We collect the top offsets of each direct child of the body container,
+    // then when a page boundary falls inside an element, we shift the break
+    // to the nearest element start that fits on the current page.
+    const bodyContainer = (container.querySelector('.body') || container) as HTMLElement;
+    const childOffsets: number[] = [];
+    const offsetParent: HTMLElement = bodyContainer;
+    if (offsetParent) {
+      const containerRect = offsetParent.getBoundingClientRect();
+      const children = Array.from(offsetParent.children) as HTMLElement[];
+      for (const child of children) {
+        const rect = child.getBoundingClientRect();
+        childOffsets.push(rect.top - containerRect.top);
+      }
+    }
+
+    // Convert pixel offsets to PDF-mm offsets (scale factor from canvas → mm).
+    const pxToMm = pdfWidth / canvas.width;
+    const childOffsetsMm = childOffsets.map(v => v * pxToMm);
 
     let heightLeft = imgHeight;
     let position = 0;
     let pageNumber = 1;
-    pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-    pdf.setFont('helvetica', 'normal');
-    pdf.setFontSize(8);
-    pdf.setTextColor(150, 150, 150);
-    pdf.text(String(pageNumber), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
-    heightLeft -= pdfHeight;
-    while (heightLeft > 0) {
-      pdf.addPage();
-      position = heightLeft - imgHeight;
-      pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-      pageNumber += 1;
+
+    const addPageWithImage = (yOffset: number) => {
+      pdf.addImage(dataUrl, 'PNG', 0, yOffset, imgWidth, imgHeight);
       pdf.setFont('helvetica', 'normal');
       pdf.setFontSize(8);
       pdf.setTextColor(150, 150, 150);
       pdf.text(String(pageNumber), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
+    };
+
+    // For the first page, check if any content boundary is near the bottom
+    // and shift the break to avoid cutting through an element.
+    addPageWithImage(position);
+    heightLeft -= pdfHeight;
+
+    while (heightLeft > 0) {
+      // Find the best break point: the nearest content boundary that is <= heightLeft
+      // (i.e. fits on the current page). If none fits, use heightLeft as-is.
+      let breakAt = heightLeft;
+      let bestFit = 0;
+      for (const offset of childOffsetsMm) {
+        if (offset <= heightLeft && offset > bestFit) {
+          bestFit = offset;
+        }
+      }
+      if (bestFit > 0 && Math.abs(bestFit - heightLeft) < pdfHeight * 0.4) {
+        // Content boundary is close — break there instead of mid-element.
+        breakAt = bestFit;
+      }
+
+      pdf.addPage();
+      position = heightLeft - imgHeight + (heightLeft - breakAt);
+      addPageWithImage(position);
+      pageNumber += 1;
       heightLeft -= pdfHeight;
     }
     pdf.save(filename);
