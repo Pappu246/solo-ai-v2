@@ -24,3 +24,27 @@ export function safeHref(url: string | null | undefined): string | undefined {
     return undefined;
   }
 }
+
+/**
+ * Like `safeHref`, but for `<img src>`: in addition to `http:`/`https:` it also
+ * allows `data:` image URLs. Images are inserted into documents as data URLs
+ * (uploads, rendered diagrams), so rejecting them would silently drop every
+ * locally-added image. Only image MIME types are accepted — a `data:text/html`
+ * URL is still refused.
+ */
+export function safeImgSrc(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  // eslint-disable-next-line no-control-regex
+  const sanitized = url.replace(/[\x00-\x1F\x7F-\x9F]/g, '').trim();
+  if (!sanitized) return undefined;
+  try {
+    const parsed = new URL(sanitized);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return sanitized;
+    if (parsed.protocol === 'data:' && /^image\/(png|jpeg|webp|gif|svg\+xml);/i.test(sanitized.slice('data:'.length))) {
+      return sanitized;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}

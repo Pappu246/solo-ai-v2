@@ -31,14 +31,33 @@ describe('buildPrintableHtml', () => {
     expect(html).toContain('class="katex"');
   });
 
-  it('never emits model-written tags, handlers or javascript: URLs', async () => {
+  it('strips scripts and handlers from pasted HTML', async () => {
     const raw = await buildPrintableHtml('x', msgs('<script>alert(1)</script> <img src=x onerror=alert(3)>'));
     expect(raw).not.toMatch(/<script/i);
-    expect(raw).not.toMatch(/<img/i);
+    expect(raw).not.toMatch(/onerror/i);
+  });
+
+  it('strips javascript: URLs from markdown links and images', async () => {
     const links = await buildPrintableHtml('x', msgs('[click](javascript:alert(1))\n\n![i](javascript:alert(2))\n\n[ok](https://example.com)'));
     expect(links).not.toMatch(/href="javascript:/i);
     expect(links).not.toMatch(/src="javascript:/i);
     expect(links).toContain('href="https://example.com"');
+  });
+
+  it('keeps pasted HTML formatting from ChatGPT-style copy', async () => {
+    const html = await buildPrintableHtml('x', msgs('<p>Hello <b>bold</b> and <em>italic</em></p>'));
+    expect(html).toContain('<b>bold</b>');
+    expect(html).toContain('<em>italic</em>');
+  });
+
+  it('keeps data: image URLs (uploads and diagrams)', async () => {
+    const html = await buildPrintableHtml('x', msgs('![diagram](data:image/png;base64,iVBORw0KGgo=)'));
+    expect(html).toMatch(/src="data:image\/png;base64,iVBORw0KGgo="/);
+  });
+
+  it('renders inline and display math with KaTeX', async () => {
+    const html = await buildPrintableHtml('x', msgs('Inline $E=mc^2$ and display $$\\int_0^1 x\\,dx$$'));
+    expect(html).toContain('class="katex"');
   });
 
   it('escapes the title and skips empty or system messages', async () => {
