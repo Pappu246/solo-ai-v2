@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { safeHref } from './url';
+import { safeHref, safeImgSrc } from './url';
 
 describe('safeHref', () => {
   it('keeps http and https URLs unchanged', () => {
@@ -34,5 +34,33 @@ describe('safeHref', () => {
     expect(safeHref('')).toBeUndefined();
     expect(safeHref(null)).toBeUndefined();
     expect(safeHref(undefined)).toBeUndefined();
+  });
+});
+
+describe('safeImgSrc', () => {
+  it('keeps http and https image URLs', () => {
+    expect(safeImgSrc('https://example.com/a.png')).toBe('https://example.com/a.png');
+    expect(safeImgSrc('http://example.com/a.jpg')).toBe('http://example.com/a.jpg');
+  });
+
+  it('keeps data: image URLs (uploads and diagrams)', () => {
+    expect(safeImgSrc('data:image/png;base64,iVBORw0KGgo=')).toBe('data:image/png;base64,iVBORw0KGgo=');
+    expect(safeImgSrc('data:image/svg+xml;base64,PHN2Zz4=')).toBe('data:image/svg+xml;base64,PHN2Zz4=');
+  });
+
+  it('rejects non-image data: URLs', () => {
+    expect(safeImgSrc('data:text/html,<script>alert(1)</script>')).toBeUndefined();
+    expect(safeImgSrc('data:application/javascript,alert(1)')).toBeUndefined();
+  });
+
+  it('rejects javascript: and other handlers', () => {
+    expect(safeImgSrc('javascript:alert(1)')).toBeUndefined();
+    expect(safeImgSrc('vbscript:alert(1)')).toBeUndefined();
+  });
+
+  it('rejects empty and undefined values', () => {
+    expect(safeImgSrc('')).toBeUndefined();
+    expect(safeImgSrc(undefined)).toBeUndefined();
+    expect(safeImgSrc(null)).toBeUndefined();
   });
 });

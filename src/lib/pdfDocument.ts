@@ -105,13 +105,43 @@ export async function buildDocumentHtml(
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
   const css = katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '';
-  const body = await buildDocumentBodyHtml(markdown, template, lang);
+  // Render Mermaid diagrams to SVG data URLs so the preview matches the PDF.
+  const withDiagrams = await replaceMermaidBlocks(markdown);
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   return `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>${css}<style>${buildDocumentCss(template)}</style></head><body>${body}</body></html>`;
 }
 
 /** Turn a title into a safe file name. */
 export function documentFilename(title: string, ext = 'pdf'): string {
   return `${(title || 'document').replace(/\s+/g, '-').replace(/[^\w.-]+/g, '').replace(/^-+|-+$/g, '') || 'document'}.${ext}`;
+}
+
+/**
+ * Resolve the KaTeX stylesheet URL for the current document.
+ *
+ * KaTeX ships its CSS as a Vite asset; importing it with `?url` gives the
+ * built URL. Returns undefined when the import fails (math then renders as
+ * plain text rather than breaking the document).
+ */
+export async function loadKatexCssUrl(): Promise<string | undefined> {
+  try {
+    return new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive a document title from its content when the user leaves the title
+ * blank: the first markdown heading, then the first non-empty line, truncated
+ * to a readable length.
+ */
+export function deriveTitle(markdown: string, fallback = 'Document'): string {
+  const text = (markdown || '').trim();
+  if (!text) return fallback;
+  const heading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '').replace(/[#*_`>[\]]/g, '').trim();
+  return candidate ? candidate.slice(0, 80) : fallback;
 }
 
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
@@ -188,11 +218,21 @@ export async function downloadPdf(
   const css = buildDocumentCss(template);
   const pageWidthPx = PAGE_WIDTH_PX[template.page];
 
+  // KaTeX CSS is required for math formulas to render. Load it as a URL and
+  // inject a <link> into the hidden container so html2canvas sees the styles.
+  let katexCssUrl: string | undefined;
+  try {
+    katexCssUrl = new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch { /* math renders as plain text without the stylesheet */ }
+
   const container = document.createElement('div');
   container.style.cssText =
     `position:fixed;left:-99999px;top:0;width:${pageWidthPx}px;` +
     `padding:${template.margin}mm;background:#fff;color:#1a1a1a;`;
-  container.innerHTML = `<style>${css}</style>${body}`;
+  container.innerHTML =
+    `<style>${css}</style>` +
+    (katexCssUrl ? `<link rel="stylesheet" href="${katexCssUrl}">` : '') +
+    body;
   document.body.appendChild(container);
 
   try {
@@ -201,14 +241,26 @@ export async function downloadPdf(
       import('jspdf'),
     ]);
 
-    // Wait for any images (uploaded or diagram) to finish loading.
-    await Promise.all(
-      [...container.querySelectorAll('img')].map(img =>
-        img.complete
+    // Wait for the stylesheet (if any) and any images (uploaded or diagram) to
+    // finish loading before capturing.
+    await Promise.all([
+      ...(katexCssUrl ? [new Promise<void>(res => {
+        const links = [...container.querySelectorAll('link')];
+        if (!links.length) { res(); return; }
+        let remaining = links.length;
+        const done = () => { if (--remaining <= 0) res(); };
+        links.forEach(l => {
+          if (l.sheet) { done(); return; }
+          l.addEventListener('load', done, { once: true });
+          l.addEventListener('error', done, { once: true });
+        });
+      })] : []),
+      ...[...container.querySelectorAll('img')].map(img =>
+        img.complete && (img as HTMLImageElement).naturalWidth > 0
           ? Promise.resolve()
           : new Promise<void>(res => { img.addEventListener('load', () => res(), { once: true }); img.addEventListener('error', () => res(), { once: true }); }),
       ),
-    );
+    ]);
 
     const canvas = await html2canvas(container, {
       scale: 2,
@@ -227,12 +279,22 @@ export async function downloadPdf(
 
     let heightLeft = imgHeight;
     let position = 0;
+    let pageNumber = 1;
     pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8);
+    pdf.setTextColor(150, 150, 150);
+    pdf.text(String(pageNumber), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
     heightLeft -= pdfHeight;
     while (heightLeft > 0) {
       pdf.addPage();
       position = heightLeft - imgHeight;
       pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
+      pageNumber += 1;
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(150, 150, 150);
+      pdf.text(String(pageNumber), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
       heightLeft -= pdfHeight;
     }
     pdf.save(filename);
