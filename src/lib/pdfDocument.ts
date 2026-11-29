@@ -105,13 +105,66 @@ export async function buildDocumentHtml(
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
   const css = katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '';
-  const body = await buildDocumentBodyHtml(markdown, template, lang);
+  // Render Mermaid diagrams to SVG data URLs so the preview matches the PDF.
+  const withDiagrams = await replaceMermaidBlocks(markdown);
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   return `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>${css}<style>${buildDocumentCss(template)}</style></head><body>${body}</body></html>`;
 }
 
 /** Turn a title into a safe file name. */
 export function documentFilename(title: string, ext = 'pdf'): string {
   return `${(title || 'document').replace(/\s+/g, '-').replace(/[^\w.-]+/g, '').replace(/^-+|-+$/g, '') || 'document'}.${ext}`;
+}
+
+/**
+ * Inject a subtle page-boundary guide into a preview document.
+ *
+ * The PDF paginates at a content height of (page height − 2×margin), so the
+ * preview draws a faint dashed line at each of those intervals to make page
+ * boundaries visible without a second renderer or editor. The guide is a pure
+ * CSS overlay (pointer-events: none) and does not alter the document content.
+ * Only the preview uses this; the printed/PDF output is unaffected.
+ */
+export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number): string {
+  const contentHeightMm = PAGE_DIMS_MM[page].height - 2 * marginMm;
+  const intervalPx = Math.round(contentHeightMm * (96 / 25.4));
+  const guide = `<style>
+body { position: relative; }
+.pdf-page-guides { position: absolute; inset: 0; pointer-events: none; z-index: 5;
+  background-image: repeating-linear-gradient(to bottom,
+    transparent 0, transparent calc(${intervalPx}px - 1px),
+    #d1d5db calc(${intervalPx}px - 1px), #d1d5db ${intervalPx}px);
+}
+</style><div class="pdf-page-guides" aria-hidden="true"></div>`;
+  return html.replace('</body>', `${guide}</body>`);
+}
+
+/**
+ * Resolve the KaTeX stylesheet URL for the current document.
+ *
+ * KaTeX ships its CSS as a Vite asset; importing it with `?url` gives the
+ * built URL. Returns undefined when the import fails (math then renders as
+ * plain text rather than breaking the document).
+ */
+export async function loadKatexCssUrl(): Promise<string | undefined> {
+  try {
+    return new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Derive a document title from its content when the user leaves the title
+ * blank: the first markdown heading, then the first non-empty line, truncated
+ * to a readable length.
+ */
+export function deriveTitle(markdown: string, fallback = 'Document'): string {
+  const text = (markdown || '').trim();
+  if (!text) return fallback;
+  const heading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '').replace(/[#*_`>[\]]/g, '').trim();
+  return candidate ? candidate.slice(0, 80) : fallback;
 }
 
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
@@ -171,11 +224,128 @@ export async function replaceMermaidBlocks(markdown: string): Promise<string> {
 
 // ── Real PDF file generation ──────────────────────────────────────────────────
 
+/** Physical page dimensions in millimetres (portrait). */
+export const PAGE_DIMS_MM: Record<PdfPage, { width: number; height: number }> = {
+  a4: { width: 210, height: 297 },
+  letter: { width: 215.9, height: 279.4 },
+};
+
+/** CSS pixels per millimetre at 96dpi — the unit bridge between screen and PDF. */
+const MM_TO_CSS_PX = 96 / 25.4;
+
+/** Content box of a page in millimetres, given the page size and margin. */
+export function contentBoxMm(page: PdfPage, marginMm: number) {
+  const { width, height } = PAGE_DIMS_MM[page];
+  return {
+    pageWidthMm: width,
+    pageHeightMm: height,
+    marginMm,
+    contentWidthMm: width - 2 * marginMm,
+    contentHeightMm: height - 2 * marginMm,
+  };
+}
+
+/**
+ * Elements whose contents should not be split across a page boundary when a
+ * reasonable break point exists (tables, diagrams, images, equations,
+ * headings, block-level body children). Long paragraphs that exceed a page
+ * still flow, because no break point can keep them whole.
+ */
+const BREAK_SENSITIVE_SELECTOR =
+  '.doc > *, .body > *, table, pre, blockquote, img, hr, .katex-display, svg, ' +
+  'h1, h2, h3, h4, h5, h6';
+
+/** A vertical band of content in full-capture-canvas bitmap pixels. */
+export interface PageSlice {
+  /** 1-based physical page number. */
+  index: number;
+  /** Slice start, inclusive, in canvas bitmap pixels. */
+  startPx: number;
+  /** Slice end, exclusive, in canvas bitmap pixels. */
+  endPx: number;
+}
+
+/**
+ * Plan per-page content slices for a rasterized document.
+ *
+ * All coordinates are in full-capture-canvas bitmap pixels (the html2canvas
+ * output). The document is divided into disjoint, contiguous slices: slice N
+ * covers [startPx, endPx) and slice N+1 starts exactly at slice N's end, so
+ * every document region appears exactly once — no overlap, no gap, no
+ * duplicated band.
+ *
+ * Break selection per page:
+ *   1. If a break-sensitive block straddles the natural page end and its top
+ *      is at least 25% down the page, break at the block's top so the whole
+ *      block moves to the next page (keeps tables/diagrams/images/equations/
+ *      headings together where possible).
+ *   2. Otherwise, if a content boundary falls past 60% of the page span,
+ *      break there (avoids large blank areas at page bottoms).
+ *   3. Otherwise cut at the exact page end — long paragraphs flow across
+ *      pages, and blocks taller than a page are split as CSS would.
+ *
+ * Pure function — unit-testable without a DOM.
+ */
+export function planPageSlices(opts: {
+  docHeightPx: number;
+  contentHeightPx: number;
+  /** Tops of all block-level content boundaries, canvas bitmap px. */
+  boundariesPx: number[];
+  /** Top/bottom bands of break-sensitive blocks, canvas bitmap px. */
+  blocksPx: Array<{ top: number; bottom: number }>;
+}): PageSlice[] {
+  const { docHeightPx, contentHeightPx, boundariesPx, blocksPx } = opts;
+  const slices: PageSlice[] = [];
+  let pageStart = 0;
+  let pageNumber = 1;
+
+  while (pageStart < docHeightPx - 0.5) {
+    const pageEnd = Math.min(pageStart + contentHeightPx, docHeightPx);
+    const span = pageEnd - pageStart;
+
+    // 1. Largest boundary past 60% of the page span.
+    let best60 = 0;
+    for (const b of boundariesPx) {
+      if (b > pageStart && b <= pageEnd && b - pageStart > span * 0.6 && b > best60) {
+        best60 = b;
+      }
+    }
+
+    // 2. Break-sensitive block straddling the page end — keep it whole on
+    //    the next page when its top is at least a quarter-page down.
+    let straddleCut = 0;
+    for (const block of blocksPx) {
+      if (block.top > pageStart && block.top <= pageEnd && block.bottom > pageEnd) {
+        const cut = block.top - pageStart;
+        if (cut >= span * 0.25 && (straddleCut === 0 || block.top < straddleCut)) {
+          straddleCut = block.top;
+        }
+      }
+    }
+
+    const candidates = [best60, straddleCut].filter(v => v > 0);
+    // Round the cut to whole canvas pixels so adjacent slices are exactly
+    // contiguous at the pixel level (no sub-pixel seams or dropped rows).
+    const cut = candidates.length ? Math.round(Math.min(...candidates)) : Math.round(pageEnd);
+
+    slices.push({ index: pageNumber, startPx: pageStart, endPx: cut });
+    pageNumber++;
+    pageStart = cut;
+  }
+  return slices;
+}
+
 /**
  * Render the document to a real, downloadable PDF file using html2canvas + jsPDF.
  * Works fully client-side (no server, no API key) and handles text, images and
  * Mermaid diagrams. Falls back to the browser print dialog if the PDF stack
  * cannot initialise.
+ *
+ * Each physical PDF page is a cropped slice of the captured document canvas,
+ * drawn exactly once at the page's content-area origin. Page geometry and
+ * margins are applied explicitly here (width/height, margin box, content-area
+ * dimensions and content positioning) — the download never relies on @page
+ * CSS during a screen capture.
  */
 export async function downloadPdf(
   markdown: string,
@@ -184,60 +354,153 @@ export async function downloadPdf(
   lang = 'en',
 ): Promise<void> {
   const withDiagrams = await replaceMermaidBlocks(markdown);
-  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   const css = buildDocumentCss(template);
-  const pageWidthPx = PAGE_WIDTH_PX[template.page];
 
-  const container = document.createElement('div');
-  container.style.cssText =
-    `position:fixed;left:-99999px;top:0;width:${pageWidthPx}px;` +
-    `padding:${template.margin}mm;background:#fff;color:#1a1a1a;`;
-  container.innerHTML = `<style>${css}</style>${body}`;
-  document.body.appendChild(container);
+  // Explicit page geometry (item: real margins). The capture canvas is the
+  // page's content area only — the same box the PDF places content in — so
+  // what is captured maps 1:1 onto the content area of each physical page.
+  const box = contentBoxMm(template.page, template.margin);
+  const contentWidthPx = Math.round(box.contentWidthMm * MM_TO_CSS_PX);
+
+  // KaTeX CSS is required for math formulas to render. Load it as a URL and
+  // inject a <link> into the capture document so html2canvas sees the styles.
+  let katexCssUrl: string | undefined;
+  try {
+    katexCssUrl = new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch { /* math renders as plain text without the stylesheet */ }
+
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
+
+  // Capture inside an isolated same-origin iframe. The app shell's global
+  // stylesheet uses oklch() colors, which html2canvas 1.x cannot parse
+  // ("Attempting to parse an unsupported color function oklch") and the
+  // stylesheet would otherwise leak into the PDF's computed styles. The
+  // iframe document carries only the document's own CSS.
+  const html = `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8">`
+    + (katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '')
+    + `<style>${css}</style></head><body>${body}</body></html>`;
+
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.tabIndex = -1;
+  iframe.style.cssText = 'position:fixed;left:-99999px;top:0;width:' + contentWidthPx + 'px;border:0;';
+  document.body.appendChild(iframe);
 
   try {
+    await new Promise<void>((resolve, reject) => {
+      iframe.onload = () => resolve();
+      iframe.onerror = () => reject(new Error('capture frame failed to load'));
+      iframe.srcdoc = html;
+    });
+
     const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
       import('html2canvas'),
       import('jspdf'),
     ]);
 
-    // Wait for any images (uploaded or diagram) to finish loading.
-    await Promise.all(
-      [...container.querySelectorAll('img')].map(img =>
-        img.complete
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error('capture frame unavailable');
+    const container = doc.body;
+
+    // Wait for the stylesheet (if any) and any images to finish loading.
+    await Promise.all([
+      ...(katexCssUrl ? [new Promise<void>(res => {
+        const links = [...container.querySelectorAll('link')];
+        if (!links.length) { res(); return; }
+        let remaining = links.length;
+        const done = () => { if (--remaining <= 0) res(); };
+        links.forEach(l => {
+          if (l.sheet) { done(); return; }
+          l.addEventListener('load', done, { once: true });
+          l.addEventListener('error', done, { once: true });
+        });
+      })] : []),
+      ...[...container.querySelectorAll('img')].map(img =>
+        img.complete && (img as HTMLImageElement).naturalWidth > 0
           ? Promise.resolve()
           : new Promise<void>(res => { img.addEventListener('load', () => res(), { once: true }); img.addEventListener('error', () => res(), { once: true }); }),
       ),
-    );
+    ]);
 
     const canvas = await html2canvas(container, {
-      scale: 2,
+      scale: 3,
       useCORS: true,
       allowTaint: false,
       backgroundColor: '#ffffff',
       logging: false,
+      windowWidth: container.scrollWidth,
+      windowHeight: container.scrollHeight,
     });
 
     const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: template.page });
     const pdfWidth = pdf.internal.pageSize.getWidth();
     const pdfHeight = pdf.internal.pageSize.getHeight();
-    const imgWidth = pdfWidth;
-    const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
 
-    let heightLeft = imgHeight;
-    let position = 0;
-    pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-    heightLeft -= pdfHeight;
-    while (heightLeft > 0) {
-      pdf.addPage();
-      position = heightLeft - imgHeight;
-      pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-      heightLeft -= pdfHeight;
+    // The capture canvas maps onto the page's content area. bitmapPxPerMm
+    // converts canvas bitmap pixels to millimetres of PDF content area.
+    const bitmapPxPerMm = canvas.width / box.contentWidthMm;
+    const contentHeightPx = Math.round(box.contentHeightMm * bitmapPxPerMm);
+
+    // Content boundaries and break-sensitive blocks, measured in FULL-CAPTURE-
+    // CANVAS coordinates: CSS pixels relative to the capture root (the iframe
+    // <body>, whose only child is .doc), converted to canvas bitmap pixels
+    // with the actual html2canvas scale (canvas.width / container.offsetWidth).
+    // Title, subtitle, rule, body and footer all participate in the
+    // page-coordinate calculations.
+    const captureRect = container.getBoundingClientRect();
+    const toCanvasPx = (cssPx: number) => cssPx * (canvas.width / container.offsetWidth);
+    const boundaryEls = Array.from(container.querySelectorAll('.doc > *, .body > *'));
+    const boundariesPx = boundaryEls.map(el => {
+      const r = (el as HTMLElement).getBoundingClientRect();
+      return toCanvasPx(r.top - captureRect.top);
+    });
+    const blocksPx = Array.from(container.querySelectorAll(BREAK_SENSITIVE_SELECTOR))
+      .map(el => {
+        const r = (el as HTMLElement).getBoundingClientRect();
+        return { top: toCanvasPx(r.top - captureRect.top), bottom: toCanvasPx(r.bottom - captureRect.top) };
+      });
+
+    // Plan disjoint, contiguous per-page slices covering the whole document.
+    const slices = planPageSlices({
+      docHeightPx: canvas.height,
+      contentHeightPx,
+      boundariesPx,
+      blocksPx,
+    });
+
+    for (const slice of slices) {
+      // Each page beyond the first needs an explicit new page — jsPDF does
+      // not auto-paginate when images are placed at the top of a page.
+      if (slice.index > 1) pdf.addPage();
+      const sliceHeightPx = slice.endPx - slice.startPx;
+      if (sliceHeightPx < 1) continue;
+
+      // Crop this page's band out of the source canvas. Each document region
+      // is rendered exactly once on exactly one physical page, so pages can
+      // never overlap, leave gaps, or duplicate content.
+      const pageCanvas = document.createElement('canvas');
+      pageCanvas.width = canvas.width;
+      pageCanvas.height = sliceHeightPx;
+      const pageCtx = pageCanvas.getContext('2d');
+      if (!pageCtx) continue;
+      pageCtx.drawImage(canvas, 0, slice.startPx, canvas.width, sliceHeightPx,
+        0, 0, canvas.width, sliceHeightPx);
+
+      // PNG is lossless — text stays sharp with no JPEG compression artifacts.
+      const sliceDataUrl = pageCanvas.toDataURL('image/png');
+
+      // Place the slice at the content-area origin: explicit left/top margin
+      // offset, content width/height, on the full physical page from jsPDF.
+      const sliceHeightMm = sliceHeightPx / bitmapPxPerMm;
+      pdf.addImage(sliceDataUrl, 'PNG', box.marginMm, box.marginMm, box.contentWidthMm, sliceHeightMm);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(150, 150, 150);
+      pdf.text(String(slice.index), pdfWidth / 2, pdfHeight - 6, { align: 'center' });
     }
     pdf.save(filename);
   } finally {
-    container.remove();
+    iframe.remove();
   }
 }
 

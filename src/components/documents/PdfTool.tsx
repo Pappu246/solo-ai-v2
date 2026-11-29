@@ -3,11 +3,24 @@ import { Download, Printer, Sparkles, Trash2, FileDown, ImagePlus, Workflow } fr
 import { Button, Spinner, useToast } from '../ui';
 import { cn } from '../../lib/cn';
 import { useT, getLanguage } from '../../lib/i18n';
+import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
+import {
+  MAX_IMAGE_DATA_URL_CHARS,
+  MAX_TOTAL_IMAGE_DATA_URL_CHARS,
+  estimateDataUrlChars,
+  reserveImage,
+  releaseImage,
+  dataUrlChars,
+  dataUrlImageChars,
+} from '../../lib/imageLimits';
 import {
   buildDocumentHtml,
   downloadPdf,
   printDocument,
   documentFilename,
+  deriveTitle,
+  loadKatexCssUrl,
+  withPreviewPageGuides,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
@@ -17,9 +30,14 @@ import {
 
 const ACCENTS = ['#4f46e5', '#0ea5e9', '#059669', '#dc2626', '#7c3aed', '#b45309', '#111827'];
 
+// Document size cap, including base64 image payloads. Image byte/character
+// caps live in imageLimits.ts so they stay consistent with this cap.
+const MAX_MARKDOWN_CHARS = 4_000_000;
+
 const SAMPLE = `# Meeting notes
 
-A short **markdown** document to show how the PDF generator handles formatting.
+A short **markdown** document to show how the PDF generator handles formatting —
+including **math**, tables, code and diagrams.
 
 ## Agenda
 
@@ -35,6 +53,14 @@ A short **markdown** document to show how the PDF generator handles formatting.
 | --- | --- | --- |
 | Migration | Priya | Done |
 | Launch | Arjun | In progress |
+
+## Math
+
+The energy–mass relation is $E = mc^2$, and the area of a circle is
+
+$$A = \\pi r^2$$
+
+## Code
 
 \`\`\`ts
 const total = items.reduce((sum, i) => sum + i.cost, 0);
@@ -61,10 +87,19 @@ export function PdfTool() {
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  // Total bytes of image data embedded in the document (guards the cap).
+  const imageBytes = useRef(0);
 
-  const insertAtCursor = (snippet: string) => {
+  // Insert a snippet at the textarea cursor. Returns true when the content
+  // was actually inserted, false when it was rejected (over the document
+  // cap) — callers that reserved image budget must release it on false.
+  const insertAtCursor = (snippet: string): boolean => {
+    if (text.length + snippet.length > MAX_MARKDOWN_CHARS) {
+      toast({ title: tr('That content is too large for the document.'), tone: 'error' });
+      return false;
+    }
     const ta = textareaRef.current;
-    if (!ta) { setText(t => t + snippet); return; }
+    if (!ta) { setText(t => t + snippet); return true; }
     const start = ta.selectionStart;
     const end = ta.selectionEnd;
     setText(text.slice(0, start) + snippet + text.slice(end));
@@ -73,6 +108,139 @@ export function PdfTool() {
       const pos = start + snippet.length;
       ta.selectionStart = ta.selectionEnd = pos;
     });
+    return true;
+  };
+
+  // Paste handler: prefer the richest clipboard representation.
+  // ChatGPT / Claude / Gemini copy produces text/html with full formatting
+  // (headings, bold, lists, tables, math, inline styles). Plain text loses
+  // all of that. We extract the HTML body, sanitize inline CSS to a safe
+  // allow-list, and insert it; the markdown pipeline's rehype-raw +
+  // rehype-sanitize handle tag-level parsing and safety.
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+
+    // 1. Try text/html (richest source).
+    const html = cd.getData('text/html');
+    if (html && html.trim()) {
+      e.preventDefault();
+      // Strip <html>/<head>/<body> wrappers if present, keep inner content.
+      let body = html;
+      const bodyMatch = body.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      if (bodyMatch) body = bodyMatch[1];
+      // Remove <script>, <style>, <meta>, <link> tags entirely.
+      body = body
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<meta[^>]*>/gi, '')
+        .replace(/<link[^>]*>/gi, '');
+      // Sanitize inline style attributes: keep only allow-listed CSS
+      // properties with safe values (font-size, color, etc.), reject
+      // url(), expression(), @import, !important, CSS variables, etc.
+      body = sanitizeHtmlStyles(body);
+      // Account for base64 images embedded in the pasted HTML with the same
+      // per-image and total limits as file uploads / clipboard images.
+      const imgs = dataUrlImageChars(body);
+      if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imageBytes.current + imgs.total > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+        toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        return;
+      }
+      if (imgs.total > 0) {
+        // Reserve synchronously, then release if insertion is rejected so
+        // only successfully inserted image data is counted.
+        const reserved = reserveImage(imageBytes.current, imgs.total);
+        if (reserved !== null) imageBytes.current = reserved;
+        if (!insertAtCursor(body) && reserved !== null) {
+          imageBytes.current = releaseImage(imageBytes.current, imgs.total);
+        }
+        return;
+      }
+      insertAtCursor(body);
+      return;
+    }
+
+    // 2. Check for clipboard image items (image/png, image/jpeg, image/webp).
+    const imageItems = Array.from(cd.items || []).filter(
+      item => item.kind === 'file' && item.type.startsWith('image/'),
+    );
+    if (imageItems.length > 0) {
+      e.preventDefault();
+      const files = imageItems
+        .map(item => item.getAsFile())
+        .filter((f): f is File => f !== null);
+      // Each file reserves its budget synchronously inside addImageAsDataUrl,
+      // so concurrent files cannot all pass the total check against a stale
+      // counter. Reservations are released if insertion fails.
+      const promises = files.map(file => addImageAsDataUrl(file, true));
+      Promise.all(promises).then(results => {
+        const valid = results.filter((r): r is { snippet: string; release: () => void } => r !== null);
+        if (valid.length === 0) return;
+        const joined = valid.map(r => r.snippet).join('\n\n');
+        if (!insertAtCursor(joined)) {
+          // Insertion rejected — release every reservation made above.
+          for (const r of valid) r.release();
+        }
+      });
+      return;
+    }
+
+    // 3. Fall back to plain text.
+    const plain = cd.getData('text/plain');
+    if (plain) {
+      e.preventDefault();
+      insertAtCursor(plain);
+    }
+  };
+
+  // Convert an image file to a markdown image snippet with a data URL.
+  // Used for clipboard image paste (screenshots, copied images) and for
+  // files picked via the Add image button.
+  //
+  // Budget is reserved SYNCHRONOUSLY, before the async FileReader starts:
+  // the per-image and total checks and the increment happen in one block, so
+  // concurrent files cannot all pass the total check against a stale counter.
+  // The reservation is released on read failure; on successful read the
+  // counter is reconciled to the actual data-URL length, and the caller
+  // releases it again if insertion is rejected — so imageBytes only ever
+  // counts successfully inserted image data.
+  const addImageAsDataUrl = (
+    file: File,
+    showToast: boolean,
+  ): Promise<{ snippet: string; release: () => void } | null> => {
+    return new Promise(resolve => {
+      const estimated = estimateDataUrlChars(file.size);
+      if (estimated > MAX_IMAGE_DATA_URL_CHARS) {
+        if (showToast) toast({ title: tr('That image is too large for the document.'), tone: 'error' });
+        resolve(null);
+        return;
+      }
+      const reserved = reserveImage(imageBytes.current, estimated);
+      if (reserved === null) {
+        if (showToast) toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        resolve(null);
+        return;
+      }
+      // Commit the reservation synchronously.
+      imageBytes.current = reserved;
+      const release = () => {
+        imageBytes.current = releaseImage(imageBytes.current, estimated);
+      };
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result);
+        // Reconcile to the true inserted cost (actual data-URL length).
+        imageBytes.current = releaseImage(imageBytes.current, estimated) + dataUrlChars(dataUrl);
+        const alt = file.name.split('[').join('').split(']').join('').replace(/\.[^.]+$/, '') || 'image';
+        resolve({ snippet: `![${alt}](${dataUrl})`, release });
+      };
+      reader.onerror = () => {
+        release();
+        if (showToast) toast({ title: tr('Could not read that image.'), tone: 'error' });
+        resolve(null);
+      };
+      reader.readAsDataURL(file);
+    });
   };
 
   const addImage = (file: File) => {
@@ -80,38 +248,42 @@ export function PdfTool() {
       toast({ title: tr('Please choose an image file.'), tone: 'error' });
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      insertAtCursor(`\n![${file.name.replace(/[[\]]/g, '')}](${dataUrl})\n`);
-    };
-    reader.onerror = () => toast({ title: tr('Could not read that image.'), tone: 'error' });
-    reader.readAsDataURL(file);
+    addImageAsDataUrl(file, true).then(result => {
+      if (!result) return;
+      if (!insertAtCursor(`\n${result.snippet}\n`)) result.release();
+    });
   };
 
+  // When the title field is blank, derive one from the document content so the
+  // PDF is never titled "Untitled document".
+  const effectiveTitle = title.trim() || deriveTitle(text, 'Document');
+
   const template: PdfTemplate = useMemo(
-    () => ({ page, margin, font, accent, title, subtitle, footer }),
-    [page, margin, font, accent, title, subtitle, footer],
+    () => ({ page, margin, font, accent, title: effectiveTitle, subtitle, footer }),
+    [page, margin, font, accent, effectiveTitle, subtitle, footer],
   );
 
   const lang = getLanguage();
 
-  // Live preview of the exact document that will be printed.
+  // Live preview of the exact document that will be printed. A subtle
+  // page-boundary guide is injected so page breaks are visible; the guide is
+  // pure CSS and does not affect the PDF output.
   useEffect(() => {
     let active = true;
     setLoading(true);
-    buildDocumentHtml(text, template, lang)
-      .then(html => { if (active) setPreview(html); })
+    loadKatexCssUrl()
+      .then(katexCssUrl => { if (!active) return; return buildDocumentHtml(text, template, lang, katexCssUrl); })
+      .then(html => { if (active) setPreview(withPreviewPageGuides(html ?? '', page, margin)); })
       .catch(() => { if (active) setPreview(''); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [text, template, lang]);
+  }, [text, template, lang, page, margin]);
 
   const runDownload = async () => {
     if (!text.trim()) { toast({ title: tr('Add some text first.'), tone: 'error' }); return; }
     setLoading(true);
     try {
-      await downloadPdf(text, template, documentFilename(title || 'document', 'pdf'), lang);
+      await downloadPdf(text, template, documentFilename(effectiveTitle, 'pdf'), lang);
       toast({ title: tr('PDF downloaded'), tone: 'success' });
     } catch {
       toast({ title: tr('Could not build the PDF. Try Print instead.'), tone: 'error' });
@@ -134,6 +306,7 @@ export function PdfTool() {
 
   const clearAll = () => {
     setText(''); setTitle(''); setSubtitle(''); setFooter('');
+    imageBytes.current = 0;
   };
 
   return (
@@ -190,6 +363,7 @@ export function PdfTool() {
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Margin')}</span>
                 <select value={margin} onChange={e => setMargin(Number(e.target.value))}
+                  aria-label="Margin"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {[8, 12, 16, 20, 24].map(m => <option key={m} value={m}>{m} mm</option>)}
                 </select>
@@ -220,8 +394,9 @@ export function PdfTool() {
             ref={textareaRef}
             value={text}
             onChange={e => setText(e.target.value)}
+            onPaste={handlePaste}
             spellCheck={false}
-            placeholder={'# Your document\n\nWrite or paste text, markdown, an image, or a ```mermaid diagram…'}
+            placeholder={'# Your document\n\nWrite or paste anything — text, markdown, HTML (from ChatGPT/web), math like $E=mc^2$, images or a ```mermaid diagram…'}
             className="flex-1 min-h-0 w-full resize-none border-0 bg-transparent p-3.5 text-sm leading-relaxed focus:outline-none placeholder:text-fg-subtle"
           />
           <div className="flex items-center gap-2 border-t border-border p-2">
@@ -263,10 +438,20 @@ export function PdfTool() {
         <div className="flex flex-col min-h-0 border border-border rounded-lg bg-surface overflow-hidden">
           <div className="flex items-center gap-2 px-3 py-2 border-b border-border">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Preview')}</span>
-            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(title || 'document', 'pdf')}</span>
+            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(effectiveTitle, 'pdf')}</span>
           </div>
           <div className="flex-1 min-h-0 overflow-auto bg-fg-subtle/10 p-4">
-            <div className="mx-auto w-full max-w-[210mm] rounded-md bg-white shadow-lg">
+            <div
+              className="mx-auto rounded-md bg-white shadow-lg"
+              style={{
+                // The preview shows the same page box as the PDF: a fixed
+                // page width with the selected margins around the content
+                // area, so the preview content width always equals the PDF
+                // content width (consistent dimensions at any panel size).
+                width: page === 'letter' ? '215.9mm' : '210mm',
+                padding: `${margin}mm`,
+              }}
+            >
               <iframe
                 ref={previewFrame}
                 title="Document preview"

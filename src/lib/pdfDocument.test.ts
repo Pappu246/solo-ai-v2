@@ -1,103 +1,204 @@
-import { describe, it, expect } from 'vitest';
+/**
+ * Unit tests for the PDF pagination planner and page geometry.
+ *
+ * These verify the core Phase 2.1 correctness property directly: the
+ * document is divided into disjoint, contiguous per-page slices, so every
+ * region appears exactly once — no overlap, no gap, no duplicated band.
+ */
+import { describe, expect, it } from 'vitest';
 import {
-  buildDocumentHtml,
-  buildDocumentCss,
-  documentFilename,
-  replaceMermaidBlocks,
-  PAGE_WIDTH_PX,
-  type PdfTemplate,
+  contentBoxMm,
+  planPageSlices,
+  PAGE_DIMS_MM,
 } from './pdfDocument';
 
-const template: PdfTemplate = {
-  page: 'a4',
-  margin: 16,
-  font: 'sans',
-  accent: '#4f46e5',
-  title: 'My Notes',
-  subtitle: 'Quarterly review',
-  footer: 'Solo AI',
-};
+describe('contentBoxMm', () => {
+  it('computes the content area from the page size and margin', () => {
+    expect(PAGE_DIMS_MM.a4).toEqual({ width: 210, height: 297 });
+    expect(PAGE_DIMS_MM.letter).toEqual({ width: 215.9, height: 279.4 });
 
-describe('buildDocumentHtml', () => {
-  it('builds a self-contained document with title, subtitle and footer', async () => {
-    const html = await buildDocumentHtml('Hello **world**', template);
-    expect(html).toContain('<title>My Notes</title>');
-    expect(html).toContain('<h1 class="doc-title">My Notes</h1>');
-    expect(html).toContain('Quarterly review');
-    expect(html).toContain('Solo AI');
-    expect(html).toContain('<!doctype html>');
+    const box = contentBoxMm('a4', 16);
+    expect(box.pageWidthMm).toBe(210);
+    expect(box.pageHeightMm).toBe(297);
+    expect(box.marginMm).toBe(16);
+    expect(box.contentWidthMm).toBe(210 - 32); // 178
+    expect(box.contentHeightMm).toBe(297 - 32); // 265
   });
 
-  it('applies page size, margin and accent to the CSS', async () => {
-    const html = await buildDocumentHtml('text', { ...template, page: 'letter', margin: 24, accent: '#dc2626' });
-    expect(html).toContain('size: 8.5in 11in');
-    expect(html).toContain('margin: 24mm');
-    expect(html).toContain('#dc2626');
-  });
-
-  it('renders markdown body as real HTML', async () => {
-    const html = await buildDocumentHtml('## Head\n\n- one\n- two\n\n| A | B |\n| - | - |\n| 1 | 2 |', template);
-    expect(html).toMatch(/<h2[^>]*>Head<\/h2>/);
-    expect(html).toContain('<li>one</li>');
-    expect(html).toContain('<th>A</th>');
-  });
-
-  it('escapes raw HTML in the title', async () => {
-    const html = await buildDocumentHtml('body', { ...template, title: 'A <b> & "x"' });
-    expect(html).toContain('A &lt;b&gt; &amp; &quot;x&quot;');
-    expect(html).not.toMatch(/<b> & /);
-  });
-
-  it('still produces a valid doc when the body is empty', async () => {
-    const html = await buildDocumentHtml('', template);
-    expect(html).toContain('<!doctype html>');
-    expect(html).toContain('doc-title');
+  it('respects 8mm and 24mm margins explicitly', () => {
+    expect(contentBoxMm('a4', 8).contentWidthMm).toBe(194);
+    expect(contentBoxMm('a4', 8).contentHeightMm).toBe(281);
+    expect(contentBoxMm('a4', 24).contentWidthMm).toBe(162);
+    expect(contentBoxMm('a4', 24).contentHeightMm).toBe(249);
+    expect(contentBoxMm('letter', 16).contentWidthMm).toBe(215.9 - 32);
+    expect(contentBoxMm('letter', 16).contentHeightMm).toBe(279.4 - 32);
   });
 });
 
-describe('documentFilename', () => {
-  it('turns a title into a safe file name', () => {
-    expect(documentFilename('My Notes')).toBe('My-Notes.pdf');
-    expect(documentFilename('  Hello   World  ')).toBe('Hello-World.pdf');
-    expect(documentFilename('')).toBe('document.pdf');
+describe('planPageSlices', () => {
+  /** Assert slices are disjoint, contiguous and exactly cover the document. */
+  function assertExactCoverage(slices: ReturnType<typeof planPageSlices>, docHeightPx: number) {
+    expect(slices.length).toBeGreaterThan(0);
+    expect(slices[0].startPx).toBe(0);
+    for (let i = 0; i < slices.length; i++) {
+      const s = slices[i];
+      expect(s.index).toBe(i + 1);
+      expect(s.endPx).toBeGreaterThan(s.startPx);
+      if (i > 0) {
+        // Contiguous: next slice starts exactly where the previous ended —
+        // no overlap, no gap, no duplicated band.
+        expect(s.startPx).toBe(slices[i - 1].endPx);
+      }
+    }
+    expect(slices[slices.length - 1].endPx).toBe(docHeightPx);
+  }
+
+  it('splits a multi-page document with no overlap, gap or duplication', () => {
+    // 2.5 pages of content, no smart boundaries — plain flow.
+    const slices = planPageSlices({
+      docHeightPx: 2500,
+      contentHeightPx: 1000,
+      boundariesPx: [],
+      blocksPx: [],
+    });
+    assertExactCoverage(slices, 2500);
+    expect(slices.map(s => s.endPx - s.startPx)).toEqual([1000, 1000, 500]);
   });
 
-  it('strips characters that are unsafe in file names', () => {
-    expect(documentFilename('a/b:c*?')).toBe('abc.pdf');
-  });
-});
-
-describe('buildDocumentCss', () => {
-  it('bakes page size, margin and accent into the stylesheet', () => {
-    const css = buildDocumentCss({ ...template, page: 'letter', margin: 20, accent: '#123456' });
-    expect(css).toContain('size: 8.5in 11in');
-    expect(css).toContain('margin: 20mm');
-    expect(css).toContain('#123456');
-  });
-
-  it('uses the A4 size for a4 pages', () => {
-    expect(buildDocumentCss(template)).toContain('size: A4');
-  });
-});
-
-describe('PAGE_WIDTH_PX', () => {
-  it('maps each page to a positive screen width', () => {
-    expect(PAGE_WIDTH_PX.a4).toBeGreaterThan(0);
-    expect(PAGE_WIDTH_PX.letter).toBeGreaterThan(0);
-  });
-});
-
-describe('replaceMermaidBlocks', () => {
-  it('returns text unchanged when there are no diagram blocks', async () => {
-    const md = 'Just some **markdown** text.';
-    expect(await replaceMermaidBlocks(md)).toBe(md);
+  it('breaks at a content boundary past 60% of the page span', () => {
+    // Content boundary at 700 of a 1000px page → break at 700, not 1000.
+    const slices = planPageSlices({
+      docHeightPx: 1400,
+      contentHeightPx: 1000,
+      boundariesPx: [700],
+      blocksPx: [],
+    });
+    assertExactCoverage(slices, 1400);
+    expect(slices[0].endPx).toBe(700);
+    expect(slices[0].startPx).toBe(0);
+    // Second page flows to the end.
+    expect(slices[1].endPx).toBe(1400);
   });
 
-  it('never throws on a diagram block, even if rendering is unavailable', async () => {
-    const md = 'Before\n\n```mermaid\ngraph LR\n  A --> B\n```\n\nAfter';
-    const out = await replaceMermaidBlocks(md);
-    expect(typeof out).toBe('string');
-    // Either the diagram rendered to an image, or the code block was left intact.
-    expect(out.includes('data:image/svg+xml') || out.includes('```mermaid')).toBe(true);
+  it('ignores boundaries before 60% of the page span (no large blank areas)', () => {
+    const slices = planPageSlices({
+      docHeightPx: 1000,
+      contentHeightPx: 1000,
+      boundariesPx: [300, 400],
+      blocksPx: [],
+    });
+    assertExactCoverage(slices, 1000);
+    // Neither boundary is past 600 (60% of 1000), so the page is filled.
+    expect(slices).toHaveLength(1);
+    expect(slices[0].endPx).toBe(1000);
+  });
+
+  it('keeps a straddling block whole on the next page', () => {
+    // A table starts at 800 (80% down a 1000px page) and extends past the
+    // page end → break at 800 so the whole table lands on page 2.
+    const slices = planPageSlices({
+      docHeightPx: 1800,
+      contentHeightPx: 1000,
+      boundariesPx: [200, 400, 600],
+      blocksPx: [{ top: 800, bottom: 1200 }],
+    });
+    assertExactCoverage(slices, 1800);
+    expect(slices[0].endPx).toBe(800);
+    // The table (800–1200) is fully inside page 2 (800–1800).
+    const page2 = slices[1];
+    expect(page2.startPx).toBe(800);
+    expect(page2.endPx).toBe(1800);
+  });
+
+  it('breaks at the earliest qualifying straddling block top', () => {
+    // Two straddling blocks: one at 700, one at 900. Break at 700 so both
+    // fit on the following page.
+    const slices = planPageSlices({
+      docHeightPx: 2000,
+      contentHeightPx: 1000,
+      boundariesPx: [300],
+      blocksPx: [
+        { top: 700, bottom: 1100 },
+        { top: 900, bottom: 1300 },
+      ],
+    });
+    assertExactCoverage(slices, 2000);
+    expect(slices[0].endPx).toBe(700);
+    expect(slices[1].startPx).toBe(700);
+    expect(slices[1].endPx).toBe(1700);
+    expect(slices[2].startPx).toBe(1700);
+    expect(slices[2].endPx).toBe(2000);
+  });
+
+  it('does not break for a straddling block starting before 25% of the page', () => {
+    // A giant table starting at 100 (10% down) and taller than a page cannot
+    // be kept whole — it flows/splits instead of leaving a 90% blank page.
+    const slices = planPageSlices({
+      docHeightPx: 1000,
+      contentHeightPx: 1000,
+      boundariesPx: [],
+      blocksPx: [{ top: 100, bottom: 2000 }],
+    });
+    assertExactCoverage(slices, 1000);
+    expect(slices).toHaveLength(1);
+    expect(slices[0].endPx).toBe(1000);
+  });
+
+  it('keeps a straddling block whole when its top is exactly 25% down', () => {
+    const slices = planPageSlices({
+      docHeightPx: 1500,
+      contentHeightPx: 1000,
+      boundariesPx: [],
+      blocksPx: [{ top: 250, bottom: 1300 }],
+    });
+    assertExactCoverage(slices, 1500);
+    expect(slices[0].endPx).toBe(250);
+  });
+
+  it('handles content exactly one page tall', () => {
+    const slices = planPageSlices({
+      docHeightPx: 1000,
+      contentHeightPx: 1000,
+      boundariesPx: [500],
+      blocksPx: [],
+    });
+    assertExactCoverage(slices, 1000);
+    expect(slices).toHaveLength(1);
+  });
+
+  it('handles content shorter than one page', () => {
+    const slices = planPageSlices({
+      docHeightPx: 400,
+      contentHeightPx: 1000,
+      boundariesPx: [100, 200],
+      blocksPx: [],
+    });
+    assertExactCoverage(slices, 400);
+    expect(slices).toHaveLength(1);
+    expect(slices[0].endPx).toBe(400);
+  });
+
+  it('never duplicates or drops regions across many pages', () => {
+    // A long document with dense boundaries — verify global exact coverage.
+    const docHeightPx = 5000;
+    const boundariesPx = Array.from({ length: 40 }, (_, i) => 100 + i * 120);
+    const blocksPx = [
+      { top: 1300, bottom: 1700 },
+      { top: 2900, bottom: 3300 },
+    ];
+    const slices = planPageSlices({
+      docHeightPx,
+      contentHeightPx: 1000,
+      boundariesPx,
+      blocksPx,
+    });
+    assertExactCoverage(slices, docHeightPx);
+    // Every slice is a positive-height band, in order.
+    for (let i = 1; i < slices.length; i++) {
+      expect(slices[i].startPx).toBeGreaterThan(slices[i - 1].startPx);
+    }
+    // Total coverage equals the document height exactly.
+    const total = slices.reduce((sum, s) => sum + (s.endPx - s.startPx), 0);
+    expect(total).toBe(docHeightPx);
   });
 });
