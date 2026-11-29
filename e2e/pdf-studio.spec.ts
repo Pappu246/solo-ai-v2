@@ -448,6 +448,18 @@ async function pasteImageFiles(page: Page, files: { name: string; bytes: Buffer 
   }, files.map(f => ({ name: f.name, data: f.bytes.toString('base64') })));
 }
 
+/**
+ * Set files on the hidden "Add image" file input (which supports multiple).
+ * This exercises the multi-file picker path: each file reserves its budget
+ * synchronously and inserts asynchronously, and the insertions must compose
+ * on the current document rather than overwrite one another.
+ */
+async function addImageFiles(page: Page, files: { name: string; bytes: Buffer }[]) {
+  await page.locator('input[type="file"]').first().setInputFiles(
+    files.map(f => ({ name: f.name, mimeType: 'image/png', buffer: f.bytes })),
+  );
+}
+
 /** A tiny valid 1x1 PNG as a Buffer. */
 function tinyPng(): Buffer {
   return Buffer.from(
@@ -571,6 +583,9 @@ test.describe('PDF Studio', () => {
 
     await pasteImageFile(page, 'pasted-shot.png', tinyPng());
 
+    // The image is inserted via an async FileReader, so wait for the
+    // insertion to land before asserting (avoids a timing-sensitive flake).
+    await expect.poll(async () => (await editor(page).inputValue()).includes('data:image/png;base64,'), { timeout: 15_000 }).toBe(true);
     const text = await editor(page).inputValue();
     expect(text).toContain('![pasted-shot](data:image/png;base64,');
     expect(text).not.toContain('pasted-shot.png](');
@@ -1139,6 +1154,145 @@ test.describe('PDF Studio', () => {
     const state = await page.evaluate(() => (window as unknown as { __alertCalled?: boolean; __xss?: string })).catch(() => ({}) as { __alertCalled?: boolean; __xss?: string });
     expect(state.__alertCalled ?? false).toBe(false);
     expect(state.__xss).toBeUndefined();
+  });
+
+  test('failed insertion after a successful FileReader read releases the reservation', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // Insert a large image first so image budget is already partially used.
+    await pasteImageFile(page, 'big.png', makeImageBuffer(1_400_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(1);
+
+    // Capture the inserted image snippet so the document can be rebuilt with it.
+    const imgA = (await editor(page).inputValue()).match(/!\[[^\]]*\]\(data:image\/png;base64,[A-Za-z0-9+/=]+\)/)![0];
+
+    // Grow the document to near the 4M-char cap. The next image's reservation
+    // still passes the image caps, but its insertion is rejected by the
+    // document cap — exercising the "FileReader succeeded, insertion failed"
+    // path with a previously inserted image already present.
+    await editor(page).fill(`${imgA}\n\n${'X'.repeat(1_300_000)}`);
+
+    await pasteImageFile(page, 'blocked.png', makeImageBuffer(700_000));
+    await expect(page.getByRole('alert').first()).toContainText('too large', { timeout: 20_000 });
+
+    const afterFail = await editor(page).inputValue();
+    expect(afterFail).toContain('![big](data:image/png;base64,');
+    expect(afterFail).not.toContain('![blocked](');
+
+    // Free document space (keeping image A) and retry the same image. If the
+    // failed reservation had lingered, the total-image cap would reject this;
+    // since it was released, the image inserts.
+    await editor(page).fill(imgA);
+    await pasteImageFile(page, 'blocked.png', makeImageBuffer(700_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(2);
+    expect(await editor(page).inputValue()).toContain('![blocked](data:image/png;base64,');
+  });
+
+  test('multiple files selected through the Add image picker are all inserted', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // Three files picked at once: each reserves synchronously and inserts
+    // asynchronously. The insertions must compose on the current document,
+    // not overwrite each other.
+    await addImageFiles(page, [
+      { name: 'one.png', bytes: tinyPng() },
+      { name: 'two.png', bytes: tinyPng() },
+      { name: 'three.png', bytes: tinyPng() },
+    ]);
+
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(3);
+    const text = await editor(page).inputValue();
+    expect(text).toContain('![one](data:image/png;base64,');
+    expect(text).toContain('![two](data:image/png;base64,');
+    expect(text).toContain('![three](data:image/png;base64,');
+  });
+
+  test('deleting an image from the editor releases its consumed budget', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // Insert a large image that uses most of the total image budget.
+    await pasteImageFile(page, 'big.png', makeImageBuffer(1_400_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(1);
+
+    // A second large image is rejected while the first is present.
+    await pasteImageFile(page, 'second.png', makeImageBuffer(1_400_000));
+    await expect(page.getByRole('alert').first()).toContainText('image limit', { timeout: 20_000 });
+    expect((await editor(page).inputValue()).match(/!\[/g)?.length ?? 0).toBe(1);
+
+    // Delete the image from the editor (replace the document with plain text).
+    await editor(page).fill('Just plain text now.');
+
+    // The budget was released, so the same large image can be inserted again.
+    await pasteImageFile(page, 'again.png', makeImageBuffer(1_400_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(1);
+    expect(await editor(page).inputValue()).toContain('![again](data:image/png;base64,');
+  });
+
+  test('a data:image URL in plain-text markdown is accounted for', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // A markdown image with a large base64 payload, under the per-image cap.
+    const dataUrl = `data:image/png;base64,${'A'.repeat(1_100_000)}`;
+    // Set the document text directly (bypassing `fill`, which waits on a huge
+    // string) and dispatch an input event so React's onChange reconciles the
+    // image accounting from the pasted data URL.
+    await page.evaluate((val: string) => {
+      const ta = document.querySelector('textarea') as HTMLTextAreaElement;
+      // Use the native setter so React's controlled-component tracker notices
+      // the change (React overrides the value property).
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(ta, val);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }, `Some text\n\n![pasted](${dataUrl})\n`);
+    await expect.poll(async () => (await editor(page).inputValue()).includes('![pasted](data:image/png;base64,'), { timeout: 30_000 }).toBe(true);
+
+    // The pasted image is accounted: a 1.46MB image (~1.95M chars) would push
+    // the total past 3M and must be rejected.
+    await pasteImageFile(page, 'added.png', makeImageBuffer(1_460_000));
+    await expect(page.getByRole('alert').first()).toContainText('image limit', { timeout: 20_000 });
+    const text = await editor(page).inputValue();
+    expect(text).toContain('![pasted](data:image/png;base64,');
+    expect(text).not.toContain('![added](');
+  });
+
+  test('editing an embedded image URL reconciles the image budget', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    await pasteImageFile(page, 'orig.png', makeImageBuffer(1_400_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(1);
+
+    // While the large image is present, a second large image is rejected.
+    await pasteImageFile(page, 'blocked.png', makeImageBuffer(1_400_000));
+    await expect(page.getByRole('alert').first()).toContainText('image limit', { timeout: 20_000 });
+
+    // Edit the embedded image down to a tiny data URL. The budget must shrink
+    // (no stale reservation left behind).
+    await editor(page).fill(`![orig](data:image/png;base64,${tinyPng().toString('base64')})`);
+
+    // Now the large image fits again — the edit released the stale budget.
+    await pasteImageFile(page, 'added.png', makeImageBuffer(1_400_000));
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(2);
+    expect(await editor(page).inputValue()).toContain('![added](data:image/png;base64,');
+  });
+
+  test('concurrent clipboard paste and file upload both insert without overwriting', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // Fire a clipboard image paste and a file-picker upload in the same tick so
+    // both FileReaders run concurrently and both insertions must compose.
+    await pasteImageFile(page, 'from-clipboard.png', tinyPng());
+    await addImageFiles(page, [{ name: 'from-upload.png', bytes: tinyPng() }]);
+
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 20_000 }).toBe(2);
+    const text = await editor(page).inputValue();
+    expect(text).toContain('![from-clipboard](data:image/png;base64,');
+    expect(text).toContain('![from-upload](data:image/png;base64,');
   });
 });
 

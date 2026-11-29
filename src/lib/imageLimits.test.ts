@@ -135,4 +135,43 @@ describe('imageLimits', () => {
       expect(dataUrlImageChars('<p>no images</p>')).toEqual({ total: 0, max: 0 });
     });
   });
+
+  describe('estimate vs actual data URL', () => {
+    it('estimateDataUrlChars is always >= the actual data URL length', () => {
+      // The component relies on the estimate being a safe upper bound so that
+      // reconciling an in-flight reservation to the real length only ever
+      // reduces the committed amount (never under-reserves).
+      for (const size of [1, 2, 3, 10, 1024, 100_000]) {
+        const base64Len = Math.ceil(size / 3) * 4;
+        const dataUrl = `data:image/png;base64,${'A'.repeat(base64Len)}`;
+        expect(estimateDataUrlChars(size)).toBeGreaterThanOrEqual(dataUrl.length);
+      }
+    });
+  });
+
+  describe('reservation release after reconciliation', () => {
+    it('releasing after reconciling to the actual size subtracts the exact amount', () => {
+      let total = 0;
+      const estimated = estimateDataUrlChars(1_000_000);
+      // Reserve synchronously and commit the estimate.
+      const reserved = reserveImage(total, estimated)!;
+      total = reserved;
+      let accounted = estimated;
+
+      // FileReader completes: reconcile the reservation to the actual size.
+      // The actual is <= the estimate (see invariant above).
+      const actual = estimated - 10;
+      total = total - accounted + actual;
+      accounted = actual;
+
+      // Insertion fails: release must subtract the *reconciled* amount, not the
+      // original estimate — otherwise the counter is left stale.
+      total = Math.max(0, total - accounted);
+      expect(total).toBe(0);
+
+      // The full budget is available again for a new image.
+      const again = reserveImage(total, estimated);
+      expect(again).toBe(estimated);
+    });
+  });
 });

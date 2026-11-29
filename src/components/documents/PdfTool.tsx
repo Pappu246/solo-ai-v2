@@ -9,7 +9,6 @@ import {
   MAX_TOTAL_IMAGE_DATA_URL_CHARS,
   estimateDataUrlChars,
   reserveImage,
-  releaseImage,
   dataUrlChars,
   dataUrlImageChars,
 } from '../../lib/imageLimits';
@@ -87,25 +86,70 @@ export function PdfTool() {
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
-  // Total bytes of image data embedded in the document (guards the cap).
+  // Image data embedded in the document. Always recomputed from the actual
+  // document text (plus in-flight reservations) by syncImageBytes(), so the
+  // counter can never drift from what is really in the document.
   const imageBytes = useRef(0);
+
+  // Synchronous mirror of the document text and the current selection.
+  // Asynchronous insertions (multi-file uploads, clipboard images) read from
+  // these refs instead of the render-time `text` closure, so several files
+  // resolving in quick succession operate on the *current* document instead
+  // of all computing from the same stale value and overwriting one another.
+  const textRef = useRef(text);
+  const cursorRef = useRef<{ start: number; end: number } | null>(null);
+  // Image characters reserved by in-flight reads that have not been inserted
+  // into the text yet. imageBytes.current is always
+  //   dataUrlImageChars(text).total + inFlightRef.current
+  // so manual edits (delete / paste / edit) reconcile automatically and an
+  // image is never counted twice (it lives either in the text or in-flight,
+  // never both).
+  const inFlightRef = useRef(0);
+
+  // Single source of truth for the committed image budget: the actual image
+  // data URLs present in the document text, plus any in-flight reservations.
+  const syncImageBytes = () => {
+    imageBytes.current = dataUrlImageChars(textRef.current).total + inFlightRef.current;
+  };
+
+  // Apply a document text change (programmatic or user) and reconcile the
+  // image budget. Used everywhere the text changes so accounting stays current.
+  const applyText = (next: string) => {
+    textRef.current = next;
+    setText(next);
+    syncImageBytes();
+  };
 
   // Insert a snippet at the textarea cursor. Returns true when the content
   // was actually inserted, false when it was rejected (over the document
-  // cap) — callers that reserved image budget must release it on false.
+  // cap). Callers that reserved image budget must settle their reservation
+  // after the call — on success the text accounts for the image, on failure
+  // the reservation is released.
   const insertAtCursor = (snippet: string): boolean => {
-    if (text.length + snippet.length > MAX_MARKDOWN_CHARS) {
+    const base = textRef.current;
+    if (base.length + snippet.length > MAX_MARKDOWN_CHARS) {
       toast({ title: tr('That content is too large for the document.'), tone: 'error' });
       return false;
     }
     const ta = textareaRef.current;
-    if (!ta) { setText(t => t + snippet); return true; }
-    const start = ta.selectionStart;
-    const end = ta.selectionEnd;
-    setText(text.slice(0, start) + snippet + text.slice(end));
+    let start: number;
+    let end: number;
+    if (cursorRef.current) {
+      start = cursorRef.current.start;
+      end = cursorRef.current.end;
+    } else if (ta) {
+      start = ta.selectionStart;
+      end = ta.selectionEnd;
+    } else {
+      start = end = base.length;
+    }
+    const next = base.slice(0, start) + snippet + base.slice(end);
+    applyText(next);
+    const pos = start + snippet.length;
+    cursorRef.current = { start: pos, end: pos };
     requestAnimationFrame(() => {
+      if (!ta) return;
       ta.focus();
-      const pos = start + snippet.length;
       ta.selectionStart = ta.selectionEnd = pos;
     });
     return true;
@@ -142,18 +186,20 @@ export function PdfTool() {
       // Account for base64 images embedded in the pasted HTML with the same
       // per-image and total limits as file uploads / clipboard images.
       const imgs = dataUrlImageChars(body);
+      syncImageBytes();
       if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imageBytes.current + imgs.total > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
         toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
         return;
       }
       if (imgs.total > 0) {
-        // Reserve synchronously, then release if insertion is rejected so
-        // only successfully inserted image data is counted.
-        const reserved = reserveImage(imageBytes.current, imgs.total);
-        if (reserved !== null) imageBytes.current = reserved;
-        if (!insertAtCursor(body) && reserved !== null) {
-          imageBytes.current = releaseImage(imageBytes.current, imgs.total);
-        }
+        // Reserve synchronously as in-flight, then settle after the insertion
+        // attempt: on success the text accounts for the images, on failure the
+        // reservation is released.
+        imageBytes.current += imgs.total;
+        inFlightRef.current += imgs.total;
+        insertAtCursor(body);
+        inFlightRef.current = Math.max(0, inFlightRef.current - imgs.total);
+        syncImageBytes();
         return;
       }
       insertAtCursor(body);
@@ -171,16 +217,16 @@ export function PdfTool() {
         .filter((f): f is File => f !== null);
       // Each file reserves its budget synchronously inside addImageAsDataUrl,
       // so concurrent files cannot all pass the total check against a stale
-      // counter. Reservations are released if insertion fails.
+      // counter. Each reservation is settled after the insertion attempt:
+      // released on failure, converted to committed text on success.
       const promises = files.map(file => addImageAsDataUrl(file, true));
       Promise.all(promises).then(results => {
-        const valid = results.filter((r): r is { snippet: string; release: () => void } => r !== null);
+        const valid = results.filter((r): r is { snippet: string; settle: () => void } => r !== null);
         if (valid.length === 0) return;
         const joined = valid.map(r => r.snippet).join('\n\n');
-        if (!insertAtCursor(joined)) {
-          // Insertion rejected — release every reservation made above.
-          for (const r of valid) r.release();
-        }
+        const ok = insertAtCursor(joined);
+        for (const r of valid) r.settle();
+        void ok;
       });
       return;
     }
@@ -200,15 +246,17 @@ export function PdfTool() {
   // Budget is reserved SYNCHRONOUSLY, before the async FileReader starts:
   // the per-image and total checks and the increment happen in one block, so
   // concurrent files cannot all pass the total check against a stale counter.
-  // The reservation is released on read failure; on successful read the
-  // counter is reconciled to the actual data-URL length, and the caller
-  // releases it again if insertion is rejected — so imageBytes only ever
-  // counts successfully inserted image data.
+  // The reservation is tracked as in-flight and settled (released on failure,
+  // converted to committed text on success) by the caller. The `settle`
+  // callback subtracts the *exact* amount currently committed for this image —
+  // the estimate while it is still reserved, or the actual data-URL length
+  // once it has been reconciled — so releasing never under- or over-subtracts.
   const addImageAsDataUrl = (
     file: File,
     showToast: boolean,
-  ): Promise<{ snippet: string; release: () => void } | null> => {
+  ): Promise<{ snippet: string; settle: () => void } | null> => {
     return new Promise(resolve => {
+      syncImageBytes();
       const estimated = estimateDataUrlChars(file.size);
       if (estimated > MAX_IMAGE_DATA_URL_CHARS) {
         if (showToast) toast({ title: tr('That image is too large for the document.'), tone: 'error' });
@@ -221,21 +269,28 @@ export function PdfTool() {
         resolve(null);
         return;
       }
-      // Commit the reservation synchronously.
+      // Commit the reservation synchronously and track it as in-flight.
       imageBytes.current = reserved;
-      const release = () => {
-        imageBytes.current = releaseImage(imageBytes.current, estimated);
+      inFlightRef.current += estimated;
+      let accounted = estimated;
+      const settle = () => {
+        inFlightRef.current = Math.max(0, inFlightRef.current - accounted);
+        syncImageBytes();
       };
       const reader = new FileReader();
       reader.onload = () => {
         const dataUrl = String(reader.result);
-        // Reconcile to the true inserted cost (actual data-URL length).
-        imageBytes.current = releaseImage(imageBytes.current, estimated) + dataUrlChars(dataUrl);
+        // Reconcile the in-flight reservation to the true data-URL length.
+        // The estimate is an upper bound (estimate >= actual), so this only
+        // ever reduces the committed amount — never under-reserves.
+        const actual = dataUrlChars(dataUrl);
+        inFlightRef.current = inFlightRef.current - accounted + actual;
+        accounted = actual;
         const alt = file.name.split('[').join('').split(']').join('').replace(/\.[^.]+$/, '') || 'image';
-        resolve({ snippet: `![${alt}](${dataUrl})`, release });
+        resolve({ snippet: `![${alt}](${dataUrl})`, settle });
       };
       reader.onerror = () => {
-        release();
+        settle();
         if (showToast) toast({ title: tr('Could not read that image.'), tone: 'error' });
         resolve(null);
       };
@@ -250,7 +305,12 @@ export function PdfTool() {
     }
     addImageAsDataUrl(file, true).then(result => {
       if (!result) return;
-      if (!insertAtCursor(`\n${result.snippet}\n`)) result.release();
+      // Settle after the insertion attempt: on success the text accounts for
+      // the image (so the in-flight reservation is dropped), on failure the
+      // reservation is released.
+      const ok = insertAtCursor(`\n${result.snippet}\n`);
+      result.settle();
+      void ok;
     });
   };
 
@@ -305,8 +365,13 @@ export function PdfTool() {
   };
 
   const clearAll = () => {
-    setText(''); setTitle(''); setSubtitle(''); setFooter('');
-    imageBytes.current = 0;
+    // Drop in-flight reservations first, then wipe the document. The image
+    // budget is recomputed from the (now empty) text, so a cleared document
+    // starts from zero and pending reads cannot keep reserving against it.
+    inFlightRef.current = 0;
+    applyText('');
+    setTitle(''); setSubtitle(''); setFooter('');
+    cursorRef.current = null;
   };
 
   return (
@@ -393,7 +458,26 @@ export function PdfTool() {
           <textarea
             ref={textareaRef}
             value={text}
-            onChange={e => setText(e.target.value)}
+            onChange={e => {
+              const v = e.target.value;
+              // Reconcile image accounting from the actual document text so
+              // manual deletes, pastes and edits update the budget (and never
+              // leave stale reservations or double-count). Reject — keeping the
+              // previous value — when the new text would push image data over
+              // the per-image or total caps (including in-flight reservations).
+              const imgs = dataUrlImageChars(v);
+              if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imgs.total + inFlightRef.current > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+                toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+                return;
+              }
+              textRef.current = v;
+              setText(v);
+              cursorRef.current = { start: e.target.selectionStart ?? v.length, end: e.target.selectionEnd ?? v.length };
+              syncImageBytes();
+            }}
+            onSelect={e => {
+              cursorRef.current = { start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd };
+            }}
             onPaste={handlePaste}
             spellCheck={false}
             placeholder={'# Your document\n\nWrite or paste anything — text, markdown, HTML (from ChatGPT/web), math like $E=mc^2$, images or a ```mermaid diagram…'}
@@ -412,7 +496,7 @@ export function PdfTool() {
             <Button variant="ghost" size="sm" onClick={() => insertAtCursor(`\n${MERMAID_SAMPLE}\n`)} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
               {tr('Add diagram')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
+            <Button variant="ghost" size="sm" onClick={() => applyText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
               {tr('Insert sample')}
             </Button>
             <Button variant="ghost" size="sm" onClick={clearAll} disabled={!text && !title} leftIcon={<Trash2 className="w-3.5 h-3.5" />}>
