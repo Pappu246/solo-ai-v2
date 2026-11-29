@@ -69,6 +69,18 @@ The total is ${'$'}{total}. See [the docs](https://example.com) for details.`;
 
 const MERMAID_SAMPLE = '```mermaid\ngraph LR\n  A[Idea] --> B[Write]\n  B --> C{Review?}\n  C -->|Yes| D[Publish]\n  C -->|No| B\n```';
 
+/**
+ * A single in-flight image reservation, owned by exactly one async image
+ * operation. It carries the document generation it was created in and the
+ * exact character amount currently committed for that image, so a stale
+ * operation's settle can never release a newer operation's budget and a
+ * cleared document can invalidate every pending operation at once.
+ */
+interface ImageReservation {
+  gen: number;
+  accounted: number;
+}
+
 /** Turn pasted text or markdown into a polished, print-ready PDF. */
 export function PdfTool() {
   const tr = useT();
@@ -98,18 +110,47 @@ export function PdfTool() {
   // of all computing from the same stale value and overwriting one another.
   const textRef = useRef(text);
   const cursorRef = useRef<{ start: number; end: number } | null>(null);
-  // Image characters reserved by in-flight reads that have not been inserted
-  // into the text yet. imageBytes.current is always
-  //   dataUrlImageChars(text).total + inFlightRef.current
-  // so manual edits (delete / paste / edit) reconcile automatically and an
-  // image is never counted twice (it lives either in the text or in-flight,
-  // never both).
-  const inFlightRef = useRef(0);
+  // Document generation token. Bumped by clearAll() so any image operation
+  // started against the previous document becomes stale: its callbacks are
+  // ignored and can never insert into (or corrupt the accounting of) the
+  // newly cleared document.
+  const genRef = useRef(0);
+  // In-flight image reservations, one per async operation. Each reservation
+  // is owned by its own operation (not a shared aggregate), so a stale
+  // settle can only ever release the budget it actually owns.
+  const reservationsRef = useRef<Set<ImageReservation>>(new Set());
+  // Active FileReaders, so clearAll can abort pending reads.
+  const readersRef = useRef<Set<FileReader>>(new Set());
+
+  // Sum of all in-flight reservation amounts (the projected, not-yet-inserted
+  // image cost). Derived from the per-operation reservations.
+  const inFlightTotal = () => {
+    let sum = 0;
+    for (const r of reservationsRef.current) sum += r.accounted;
+    return sum;
+  };
 
   // Single source of truth for the committed image budget: the actual image
   // data URLs present in the document text, plus any in-flight reservations.
   const syncImageBytes = () => {
-    imageBytes.current = dataUrlImageChars(textRef.current).total + inFlightRef.current;
+    imageBytes.current = dataUrlImageChars(textRef.current).total + inFlightTotal();
+  };
+
+  // Create a per-operation reservation for `chars` image characters and a
+  // generation-safe settle. A settle only releases the budget when the
+  // reservation is still active for the current generation — after a Clear the
+  // reservation is gone and settle becomes a no-op, so it can never decrement
+  // a newer upload's reservation.
+  const createReservation = (chars: number): { reservation: ImageReservation; settle: () => void } => {
+    const reservation: ImageReservation = { gen: genRef.current, accounted: chars };
+    reservationsRef.current.add(reservation);
+    const settle = () => {
+      if (reservation.gen !== genRef.current) return; // stale — Clear dropped it
+      if (!reservationsRef.current.has(reservation)) return;
+      reservationsRef.current.delete(reservation);
+      syncImageBytes();
+    };
+    return { reservation, settle };
   };
 
   // Apply a document text change (programmatic or user) and reconcile the
@@ -192,14 +233,10 @@ export function PdfTool() {
         return;
       }
       if (imgs.total > 0) {
-        // Reserve synchronously as in-flight, then settle after the insertion
-        // attempt: on success the text accounts for the images, on failure the
-        // reservation is released.
-        imageBytes.current += imgs.total;
-        inFlightRef.current += imgs.total;
+        // HTML paste is synchronous: insert and let syncImageBytes (called by
+        // applyText) reconcile the images from the actual document text. The
+        // per-image/total limits were already enforced by the check above.
         insertAtCursor(body);
-        inFlightRef.current = Math.max(0, inFlightRef.current - imgs.total);
-        syncImageBytes();
         return;
       }
       insertAtCursor(body);
@@ -217,24 +254,36 @@ export function PdfTool() {
         .filter((f): f is File => f !== null);
       // Each file reserves its budget synchronously inside addImageAsDataUrl,
       // so concurrent files cannot all pass the total check against a stale
-      // counter. Each reservation is settled after the insertion attempt:
-      // released on failure, converted to committed text on success.
+      // counter. Discard any result that became stale (Clear happened while
+      // reading) and settle the rest before inserting so their budget is
+      // released on failure or re-counted from the text on success.
       const promises = files.map(file => addImageAsDataUrl(file, true));
       Promise.all(promises).then(results => {
-        const valid = results.filter((r): r is { snippet: string; settle: () => void } => r !== null);
+        const valid = results.filter((r): r is { snippet: string; settle: () => void; isStale: () => boolean } => r !== null);
         if (valid.length === 0) return;
-        const joined = valid.map(r => r.snippet).join('\n\n');
-        const ok = insertAtCursor(joined);
-        for (const r of valid) r.settle();
-        void ok;
+        const fresh = valid.filter(r => !r.isStale());
+        if (fresh.length === 0) return;
+        for (const r of fresh) r.settle();
+        const joined = fresh.map(r => r.snippet).join('\n\n');
+        insertAtCursor(joined);
       });
       return;
     }
 
-    // 3. Fall back to plain text.
+    // 3. Fall back to plain text. Plain-text Markdown can carry embedded
+    // data:image base64 payloads, so enforce the same image limits as the
+    // HTML route before inserting — otherwise this path would bypass the
+    // image-specific checks. Ordinary text (no images, or within limits)
+    // still pastes normally.
     const plain = cd.getData('text/plain');
     if (plain) {
       e.preventDefault();
+      const imgs = dataUrlImageChars(plain);
+      syncImageBytes();
+      if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imageBytes.current + imgs.total > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+        toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        return;
+      }
       insertAtCursor(plain);
     }
   };
@@ -246,15 +295,19 @@ export function PdfTool() {
   // Budget is reserved SYNCHRONOUSLY, before the async FileReader starts:
   // the per-image and total checks and the increment happen in one block, so
   // concurrent files cannot all pass the total check against a stale counter.
-  // The reservation is tracked as in-flight and settled (released on failure,
-  // converted to committed text on success) by the caller. The `settle`
-  // callback subtracts the *exact* amount currently committed for this image —
-  // the estimate while it is still reserved, or the actual data-URL length
-  // once it has been reconciled — so releasing never under- or over-subtracts.
+  // The reservation is owned by this operation (per-operation, generation-
+  // tagged) and settled by the caller: released on failure, converted to
+  // committed text on success. The settle callback subtracts the *exact*
+  // amount currently committed for this image — the estimate while it is still
+  // reserved, or the actual data-URL length once reconciled — so releasing
+  // never under- or over-subtracts. If Clear() runs while the reader is pending,
+  // the operation is stale: isStale() is true and the caller discards it, and
+  // the reader is aborted so its callbacks can never insert or corrupt the
+  // newer document session's accounting.
   const addImageAsDataUrl = (
     file: File,
     showToast: boolean,
-  ): Promise<{ snippet: string; settle: () => void } | null> => {
+  ): Promise<{ snippet: string; settle: () => void; isStale: () => boolean } | null> => {
     return new Promise(resolve => {
       syncImageBytes();
       const estimated = estimateDataUrlChars(file.size);
@@ -269,29 +322,40 @@ export function PdfTool() {
         resolve(null);
         return;
       }
-      // Commit the reservation synchronously and track it as in-flight.
+      // Commit the reservation synchronously, owned by this operation.
       imageBytes.current = reserved;
-      inFlightRef.current += estimated;
-      let accounted = estimated;
-      const settle = () => {
-        inFlightRef.current = Math.max(0, inFlightRef.current - accounted);
-        syncImageBytes();
-      };
+      const { reservation, settle } = createReservation(estimated);
       const reader = new FileReader();
+      readersRef.current.add(reader);
       reader.onload = () => {
+        readersRef.current.delete(reader);
+        // A Clear during the read invalidates this operation: discard the
+        // result and do not reconcile or insert.
+        if (reservation.gen !== genRef.current) {
+          resolve(null);
+          return;
+        }
         const dataUrl = String(reader.result);
-        // Reconcile the in-flight reservation to the true data-URL length.
-        // The estimate is an upper bound (estimate >= actual), so this only
-        // ever reduces the committed amount — never under-reserves.
-        const actual = dataUrlChars(dataUrl);
-        inFlightRef.current = inFlightRef.current - accounted + actual;
-        accounted = actual;
+        // Reconcile the reservation to the true data-URL length. The estimate
+        // is an upper bound (estimate >= actual), so this only ever reduces the
+        // committed amount — never under-reserves.
+        reservation.accounted = dataUrlChars(dataUrl);
         const alt = file.name.split('[').join('').split(']').join('').replace(/\.[^.]+$/, '') || 'image';
-        resolve({ snippet: `![${alt}](${dataUrl})`, settle });
+        resolve({
+          snippet: `![${alt}](${dataUrl})`,
+          settle,
+          isStale: () => reservation.gen !== genRef.current,
+        });
       };
       reader.onerror = () => {
+        readersRef.current.delete(reader);
         settle();
         if (showToast) toast({ title: tr('Could not read that image.'), tone: 'error' });
+        resolve(null);
+      };
+      reader.onabort = () => {
+        readersRef.current.delete(reader);
+        settle();
         resolve(null);
       };
       reader.readAsDataURL(file);
@@ -305,12 +369,13 @@ export function PdfTool() {
     }
     addImageAsDataUrl(file, true).then(result => {
       if (!result) return;
-      // Settle after the insertion attempt: on success the text accounts for
-      // the image (so the in-flight reservation is dropped), on failure the
-      // reservation is released.
-      const ok = insertAtCursor(`\n${result.snippet}\n`);
+      // Discard results that became stale (Clear ran while reading): they must
+      // not insert into the newer, cleared document.
+      if (result.isStale()) return;
+      // Settle before inserting: on success the text accounts for the image
+      // (the reservation is dropped), on failure the reservation is released.
       result.settle();
-      void ok;
+      insertAtCursor(`\n${result.snippet}\n`);
     });
   };
 
@@ -365,10 +430,16 @@ export function PdfTool() {
   };
 
   const clearAll = () => {
-    // Drop in-flight reservations first, then wipe the document. The image
-    // budget is recomputed from the (now empty) text, so a cleared document
-    // starts from zero and pending reads cannot keep reserving against it.
-    inFlightRef.current = 0;
+    // Invalidate every pending image operation: bump the generation so stale
+    // callbacks (FileReader onload/onerror/settle) are ignored, abort active
+    // readers, and drop all reservations. A stale operation can then neither
+    // insert into the cleared document nor decrement a newer upload's budget.
+    genRef.current += 1;
+    for (const reader of readersRef.current) {
+      try { reader.abort(); } catch { /* reader already closed */ }
+    }
+    readersRef.current.clear();
+    reservationsRef.current.clear();
     applyText('');
     setTitle(''); setSubtitle(''); setFooter('');
     cursorRef.current = null;
@@ -466,7 +537,7 @@ export function PdfTool() {
               // previous value — when the new text would push image data over
               // the per-image or total caps (including in-flight reservations).
               const imgs = dataUrlImageChars(v);
-              if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imgs.total + inFlightRef.current > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+              if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imgs.total + inFlightTotal() > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
                 toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
                 return;
               }

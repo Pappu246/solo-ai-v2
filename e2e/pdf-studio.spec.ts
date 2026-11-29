@@ -460,6 +460,34 @@ async function addImageFiles(page: Page, files: { name: string; bytes: Buffer }[
   );
 }
 
+/**
+ * Gate FileReader.onload so a read stays "pending" until window.__releaseRead
+ * is set to true. This makes it deterministic to test that Clear() invalidates
+ * in-flight image operations: the read completes internally but its onload is
+ * held, so Clear can run while the operation is still pending, and the held
+ * callback can then be released to verify it is rejected as stale.
+ */
+async function gateFileReader(page: Page) {
+  await page.addInitScript(() => {
+    const proto = FileReader.prototype;
+    const orig = proto.readAsDataURL;
+    proto.readAsDataURL = function (...args: unknown[]) {
+      orig.apply(this, args);
+      const onload = this.onload;
+      this.onload = (e: Event) => {
+        const release = () => {
+          if ((window as unknown as { __releaseRead?: boolean }).__releaseRead) {
+            onload?.call(this, e);
+          } else {
+            setTimeout(release, 10);
+          }
+        };
+        setTimeout(release, 10);
+      };
+    };
+  });
+}
+
 /** A tiny valid 1x1 PNG as a Buffer. */
 function tinyPng(): Buffer {
   return Buffer.from(
@@ -1293,6 +1321,132 @@ test.describe('PDF Studio', () => {
     const text = await editor(page).inputValue();
     expect(text).toContain('![from-clipboard](data:image/png;base64,');
     expect(text).toContain('![from-upload](data:image/png;base64,');
+  });
+
+  test('an oversized text/plain clipboard image paste is rejected and leaves the editor unchanged', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('Keep this text unchanged.');
+
+    // Write plain text containing a Markdown image data URL that exceeds the
+    // per-image character cap, then paste it with a real Ctrl+V.
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const dataUrl = `data:image/png;base64,${'A'.repeat(2_000_001)}`;
+      const markdown = `Before\n\n![huge](${dataUrl})\n\nAfter`;
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([markdown], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    // The paste is rejected with a clear error, and the editor is unchanged.
+    await expect(page.getByRole('alert').first()).toContainText('image limit', { timeout: 20_000 });
+    expect(await editor(page).inputValue()).toBe('Keep this text unchanged.');
+  });
+
+  test('a valid text/plain clipboard image paste is accepted', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('Before\n\n');
+    await editor(page).click();
+
+    // Write plain text with a small Markdown image data URL and paste it.
+    await page.evaluate(async (dataUrl: string) => {
+      const markdown = `![pic](${dataUrl})\n\nAfter`;
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': new Blob([markdown], { type: 'text/plain' }),
+      })]);
+    }, `data:image/png;base64,${tinyPng().toString('base64')}`);
+    await page.keyboard.press('Control+v');
+
+    await expect.poll(async () => (await editor(page).inputValue()).includes('data:image/png;base64,'), { timeout: 15_000 }).toBe(true);
+    const text = await editor(page).inputValue();
+    expect(text).toContain('![pic](data:image/png;base64,');
+    expect(text).toContain('Before');
+    expect(text).toContain('After');
+  });
+
+  test('Clear while a FileReader is pending does not insert the stale image', async ({ page, app }) => {
+    await gateFileReader(page);
+    await app.open();
+    await openPdfStudio(page);
+
+    // Text so Clear is enabled.
+    await editor(page).fill('Some text to enable Clear.');
+
+    // Start a real image upload; the read is now pending (onload gated).
+    await addImageFiles(page, [{ name: 'pending.png', bytes: makeImageBuffer(1000) }]);
+    await page.waitForTimeout(250);
+
+    // Clear the document while the read is still pending.
+    await page.getByRole('button', { name: 'Clear' }).click();
+    await expect(editor(page)).toHaveValue('', { timeout: 10_000 });
+
+    // Release the pending read — its onload fires now, but it is stale.
+    await page.evaluate(() => { (window as unknown as { __releaseRead?: boolean }).__releaseRead = true; });
+    await page.waitForTimeout(500);
+
+    // The stale callback must not insert into the cleared document.
+    expect(await editor(page).inputValue()).toBe('');
+  });
+
+  test('a new image upload after Clear inserts and stale accounting is not corrupted', async ({ page, app }) => {
+    await gateFileReader(page);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('pre');
+
+    // Start an old upload (read pending).
+    await addImageFiles(page, [{ name: 'old.png', bytes: makeImageBuffer(1000) }]);
+    await page.waitForTimeout(250);
+
+    // Clear: the old operation becomes stale.
+    await page.getByRole('button', { name: 'Clear' }).click();
+    await expect(editor(page)).toHaveValue('', { timeout: 10_000 });
+
+    // Start a new upload (fresh generation).
+    await addImageFiles(page, [{ name: 'new.png', bytes: makeImageBuffer(1000) }]);
+    await page.waitForTimeout(300);
+
+    // Release both reads. The old is stale (rejected), the new is fresh.
+    await page.evaluate(() => { (window as unknown as { __releaseRead?: boolean }).__releaseRead = true; });
+
+    await expect.poll(async () => (await editor(page).inputValue()).match(/!\[/g)?.length ?? 0, { timeout: 15_000 }).toBe(1);
+    const text = await editor(page).inputValue();
+    expect(text).toContain('![new](data:image/png;base64,');
+    expect(text).not.toContain('![old](');
+  });
+
+  test('Clear during concurrent multiple-file uploads leaves the document empty', async ({ page, app }) => {
+    await gateFileReader(page);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('pre');
+
+    // Start three concurrent uploads (all reads pending).
+    await addImageFiles(page, [
+      { name: 'a.png', bytes: makeImageBuffer(1000) },
+      { name: 'b.png', bytes: makeImageBuffer(1000) },
+      { name: 'c.png', bytes: makeImageBuffer(1000) },
+    ]);
+    await page.waitForTimeout(300);
+
+    // Clear while all reads are pending.
+    await page.getByRole('button', { name: 'Clear' }).click();
+    await expect(editor(page)).toHaveValue('', { timeout: 10_000 });
+
+    // Release all pending reads — all are stale and must be rejected.
+    await page.evaluate(() => { (window as unknown as { __releaseRead?: boolean }).__releaseRead = true; });
+    await page.waitForTimeout(600);
+
+    expect(await editor(page).inputValue()).toBe('');
   });
 });
 
