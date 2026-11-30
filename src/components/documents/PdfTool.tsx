@@ -4,6 +4,7 @@ import { Button, Spinner, useToast } from '../ui';
 import { cn } from '../../lib/cn';
 import { useT, getLanguage } from '../../lib/i18n';
 import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
+import { stripClipboardFragmentMarkers } from '../../lib/exportPdf';
 import {
   MAX_IMAGE_DATA_URL_CHARS,
   MAX_TOTAL_IMAGE_DATA_URL_CHARS,
@@ -213,7 +214,17 @@ export function PdfTool() {
       // Strip <html>/<head>/<body> wrappers if present, keep inner content.
       let body = html;
       const bodyMatch = body.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-      if (bodyMatch) body = bodyMatch[1];
+      if (bodyMatch && bodyMatch[1].trim()) body = bodyMatch[1];
+      else if (bodyMatch) {
+        // Empty body: the browser may have auto-closed a malformed comment
+        // and appended an empty `<html><head></head><body></body></html>`
+        // wrapper, with the real content sitting (commented out) in the head.
+        const headMatch = body.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+        if (headMatch?.[1]?.trim()) body = headMatch[1];
+      }
+      // Remove clipboard boundary markers (StartFragment/EndFragment etc.)
+      // — they are clipboard bookkeeping, not document content.
+      body = stripClipboardFragmentMarkers(body);
       // Remove <script>, <style>, <meta>, <link> tags entirely.
       body = body
         .replace(/<script[\s\S]*?<\/script>/gi, '')

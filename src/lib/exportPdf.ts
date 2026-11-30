@@ -7,7 +7,7 @@ import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import type { Message } from '../types';
 import { normalizeMathDelimiters } from './markdown';
 import { safeHref, safeImgSrc } from './url';
-import { sanitizeHtmlStyles } from './sanitizeCss';
+import { sanitizeHtmlStyles, sanitizeTableHeaderContrast } from './sanitizeCss';
 
 type ExportMessage = Pick<Message, 'role' | 'content' | 'model_name' | 'model'>;
 
@@ -247,10 +247,49 @@ export function ensureHtmlBlockBreaks(text: string): string {
 }
 
 /**
+ * Strip clipboard boundary markers from pasted HTML.
+ *
+ * Word, Gmail, Outlook and other rich-text editors wrap copied content in
+ * `<!--StartFragment-->` / `<!--EndFragment-->` (or
+ * `<!--Start of Selected Content-->` / `<!--End of Selected Content-->`)
+ * comments. These are clipboard bookkeeping, not document content, but they
+ * can survive into the document text and, when the document text is used to
+ * derive a title or is re-parsed, leak into the visible output. This removes
+ * well-formed markers and cleans up malformed remnants (e.g. an unterminated
+ * `<!--StartFragment` that would otherwise swallow the rest of the document
+ * as an HTML comment). Legitimate content is never removed — only the
+ * boundary comments themselves.
+ */
+export function stripClipboardFragmentMarkers(html: string): string {
+  let out = html;
+  // Marker comments that wrap content: a malformed/unterminated marker gets
+  // closed by the browser (e.g. `<!--StartFragment\n<content>-->`), trapping
+  // the real content inside the comment. Unwrap these by keeping the inner
+  // content. Well-formed markers match with an empty capture and are simply
+  // removed. The lazy `([\s\S]*?)` stops at the first `-->`, so content that
+  // legitimately contains `-->` is never swallowed.
+  out = out.replace(
+    /<!--\s*(?:Start|End)\s*(?:Fragment|of\s+Selected\s+Content)\b([\s\S]*?)-->/gi,
+    (_m, inner: string) => inner,
+  );
+  // Malformed remnants: a marker with no closing `-->` at all (e.g.
+  // `<!--StartFragment` at the very end). These would open an HTML comment
+  // that swallows the rest of the document, so strip the marker text itself
+  // without eating the content that follows.
+  out = out.replace(
+    /<!--\s*(?:Start|End)\s*(?:Fragment|of\s+Selected\s+Content)\b\s*(?:--?)?(?!>)/gi,
+    '',
+  );
+  return out;
+}
+
+/**
  * Pre-sanitize pasted HTML before the markdown pipeline:
+ *   - Strip clipboard boundary markers (StartFragment/EndFragment, etc.).
  *   - Strip <style> tag content entirely (CSS text becomes document text
  *     if only the tag is removed — the content must be removed too).
  *   - Sanitize all inline style attributes to the safe allow-list.
+ *   - Enforce readable table-header foreground contrast.
  *   - Strip <form>, <input>, <button>, <select>, <textarea> elements that
  *     could be used for UI-redressing or data exfiltration.
  *
@@ -260,14 +299,17 @@ export function ensureHtmlBlockBreaks(text: string): string {
  * the pipeline ever sees them.
  */
 function preSanitizeHtml(html: string): string {
-  const withoutStyles = html
+  const withoutMarkers = stripClipboardFragmentMarkers(html);
+  const withoutStyles = withoutMarkers
     // Remove <style> tag AND its content entirely.
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     // Remove form-related elements entirely.
     .replace(/<\/?(?:form|input|button|select|textarea|option)\b[^>]*>/gi, '');
   // Sanitize inline style attributes with the shared allow-list sanitizer
   // (quote-aware, single implementation — no conflicting sanitizers).
-  return sanitizeHtmlStyles(withoutStyles);
+  const sanitized = sanitizeHtmlStyles(withoutStyles);
+  // Table headers with invisible foreground colors get a readable fallback.
+  return sanitizeTableHeaderContrast(sanitized);
 }
 
 export async function renderMarkdownToHtml(markdown: string): Promise<string> {

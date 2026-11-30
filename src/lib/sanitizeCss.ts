@@ -180,6 +180,112 @@ function matchStyleAttr(html: string, start: number): { start: number; value: st
 }
 
 /**
+ * Parse a CSS color string into RGB.
+ *
+ * Supports `#rgb`, `#rrggbb`, `rgb(...)` / `rgba(...)` and a small set of
+ * named colors. Returns null when the value cannot be parsed — callers then
+ * leave the original value untouched rather than guessing.
+ */
+export function parseColor(value: string): { r: number; g: number; b: number } | null {
+  const v = value.trim().toLowerCase();
+  const hex = v.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3) h = h.split('').map(c => c + c).join('');
+    const num = parseInt(h, 16);
+    return { r: (num >> 16) & 255, g: (num >> 8) & 255, b: num & 255 };
+  }
+  const rgb = v.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (rgb) return { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]) };
+  const NAMED: Record<string, string> = {
+    white: '#ffffff', black: '#000000', red: '#ff0000', green: '#008000',
+    blue: '#0000ff', gray: '#808080', grey: '#808080', silver: '#c0c0c0',
+    maroon: '#800000', navy: '#000080', teal: '#008080', olive: '#808000',
+    purple: '#800080', lime: '#00ff00', aqua: '#00ffff', cyan: '#00ffff',
+    fuchsia: '#ff00ff', magenta: '#ff00ff', yellow: '#ffff00',
+  };
+  const named = NAMED[v];
+  if (named) return parseColor(named);
+  return null;
+}
+
+/** WCAG relative luminance of an RGB color (0 = black, 1 = white). */
+function relativeLuminance(c: { r: number; g: number; b: number }): number {
+  const f = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+}
+
+/** WCAG contrast ratio between two colors (1 = identical, 21 = black/white). */
+export function contrastRatio(a: { r: number; g: number; b: number }, b: { r: number; g: number; b: number }): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/** Minimum WCAG AA contrast for normal text. */
+const MIN_CONTRAST = 4.5;
+
+/**
+ * Enforce readable table-header contrast in an HTML string.
+ *
+ * Pasted HTML (Word/Gmail/web) often carries inline styles like
+ * `color:#ffffff;background-color:#d9d9d9` on `<th>` cells — white text on a
+ * light grey background, which is invisible in the PDF. This rewrites the
+ * foreground color of every `<th>` whose computed contrast against its
+ * background falls below WCAG AA, picking black or white (whichever
+ * contrasts more with the background) as the fallback.
+ *
+ * Intentional background colors are preserved — only the foreground color is
+ * adjusted. When no background is specified the document's default light
+ * header background is assumed; when no color is specified the inherited
+ * dark text color is assumed. Unparseable colors are left untouched.
+ */
+export function sanitizeTableHeaderContrast(html: string): string {
+  return html.replace(/<th\b[^>]*>/gi, tag => {
+    const found = matchStyleAttr(tag, 0);
+    if (!found) return tag;
+    const declarations = splitDeclarations(decodeEntities(found.value));
+    let color: string | null = null;
+    let background: string | null = null;
+    for (const decl of declarations) {
+      const colon = decl.indexOf(':');
+      if (colon === -1) continue;
+      const prop = decl.slice(0, colon).trim().toLowerCase();
+      const value = decl.slice(colon + 1).trim();
+      if (prop === 'color' && !color) color = value;
+      if (prop === 'background-color' && !background) background = value;
+    }
+    const bg = parseColor(background ?? '#f0f0f0');
+    if (!bg) return tag;
+    const fg = parseColor(color ?? '#1a1a1a');
+    if (fg && contrastRatio(fg, bg) >= MIN_CONTRAST) return tag;
+
+    // Rewrite the color declaration with a readable fallback; keep every
+    // other declaration (and the background color) exactly as it was.
+    const black = { r: 0, g: 0, b: 0 };
+    const white = { r: 255, g: 255, b: 255 };
+    const fallback = contrastRatio(black, bg) >= contrastRatio(white, bg) ? '#000000' : '#ffffff';
+    const rewritten = declarations.map(decl => {
+      const colon = decl.indexOf(':');
+      if (colon === -1) return decl;
+      const prop = decl.slice(0, colon).trim().toLowerCase();
+      if (prop === 'color') return `color: ${fallback}`;
+      return decl;
+    });
+    if (!color && !declarations.some(d => d.toLowerCase().startsWith('color'))) {
+      rewritten.push(`color: ${fallback}`);
+    }
+    const clean = rewritten.join('; ');
+    return tag.slice(0, found.start) + `style="${escapeAttrValue(clean)}"` + tag.slice(found.end);
+  });
+}
+
+/**
  * Sanitize all inline `style` attributes in an HTML string.
  *
  * Uses a quote-aware scanner to find `style="..."` attributes (including

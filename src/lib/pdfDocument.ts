@@ -158,12 +158,23 @@ export async function loadKatexCssUrl(): Promise<string | undefined> {
  * Derive a document title from its content when the user leaves the title
  * blank: the first markdown heading, then the first non-empty line, truncated
  * to a readable length.
+ *
+ * HTML (pasted from ChatGPT/web, possibly wrapped in clipboard fragment
+ * markers) is stripped from the candidate so raw markup never becomes the
+ * visible document title.
  */
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
   const text = (markdown || '').trim();
   if (!text) return fallback;
   const heading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
-  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '').replace(/[#*_`>[\]]/g, '').trim();
+  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '')
+    // Strip clipboard boundary markers and HTML tags/comments so pasted
+    // markup is never shown as the title text.
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/[#*_`>\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   return candidate ? candidate.slice(0, 80) : fallback;
 }
 

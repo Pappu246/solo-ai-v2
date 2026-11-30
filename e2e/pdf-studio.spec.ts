@@ -1448,6 +1448,217 @@ test.describe('PDF Studio', () => {
 
     expect(await editor(page).inputValue()).toBe('');
   });
+
+  test('HTML clipboard with StartFragment and EndFragment markers pastes cleanly', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const html = [
+        '<!--StartFragment-->',
+        '<p style="font-family: Arial, sans-serif; font-size: 14pt;"><strong>Hello</strong> clipboard content</p>',
+        '<p style="font-family: Arial, sans-serif;">Second paragraph</p>',
+        '<!--EndFragment-->',
+      ].join('\n');
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['Hello clipboard content Second paragraph'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    // The markers never enter the document text.
+    const text = await editor(page).inputValue();
+    expect(text).not.toContain('StartFragment');
+    expect(text).not.toContain('EndFragment');
+    expect(text).toContain('<p style="font-family: Arial, sans-serif; font-size: 14pt">');
+
+    // The content reaches the preview without raw markup or markers.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('Hello');
+      expect(html).toContain('Second paragraph');
+      expect(html).not.toContain('StartFragment');
+      expect(html).not.toContain('EndFragment');
+      expect(html).not.toContain('&lt;p');
+    }).toPass({ timeout: 15_000 });
+
+    // The derived title is clean text, not raw clipboard markup.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      const titleMatch = html.match(/<h1 class="doc-title">([^<]*)<\/h1>/);
+      expect(titleMatch).not.toBeNull();
+      expect(titleMatch![1]).not.toContain('<');
+      expect(titleMatch![1]).not.toContain('StartFragment');
+    }).toPass({ timeout: 15_000 });
+  });
+
+  test('HTML clipboard without fragment markers still pastes rich content', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const html = '<h3>No Markers</h3><p>Rich <b>bold</b> and <em>italic</em> content.</p>';
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['No Markers Rich bold and italic content.'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    const text = await editor(page).inputValue();
+    expect(text).toContain('<h3>No Markers</h3>');
+    expect(text).toContain('<b>bold</b>');
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('No Markers');
+      expect(html).toContain('<b>bold</b>');
+      expect(html).toContain('<em>italic</em>');
+    }).toPass({ timeout: 15_000 });
+  });
+
+  test('malformed clipboard fragment boundaries are stripped without losing content', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      // Unterminated start marker — would swallow the rest of the document
+      // as an HTML comment if left in place.
+      const html = '<!--StartFragment\n<p style="font-family: Arial, sans-serif;">Hello clipboard</p>';
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['Hello clipboard'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    const text = await editor(page).inputValue();
+    expect(text).not.toContain('StartFragment');
+    expect(text).toContain('Hello clipboard');
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('Hello clipboard');
+      expect(html).not.toContain('StartFragment');
+    }).toPass({ timeout: 15_000 });
+  });
+
+  test('inline font styles, bold, italic and colored text survive the paste', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const html = [
+        '<p style="font-family: Arial, sans-serif; font-size: 16pt; color: #c62828;">Styled text</p>',
+        '<p><strong>bold</strong> and <em>italic</em> and <span style="color: #1565c0;">colored</span></p>',
+      ].join('\n');
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['Styled text bold and italic and colored'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('Styled text');
+      expect(html).toContain('<strong>bold</strong>');
+      expect(html).toContain('<em>italic</em>');
+      expect(html).toContain('colored');
+      // The safe inline styles survive sanitization.
+      expect(html).toMatch(/font-family:\s*Arial/);
+      expect(html).toMatch(/color:\s*#c62828/);
+      expect(html).toMatch(/color:\s*#1565c0/);
+    }).toPass({ timeout: 15_000 });
+  });
+
+  test('a four-column table has readable header contrast in the preview', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      // White header text on a light grey background — invisible without a
+      // contrast fallback.
+      const th = 'color: #ffffff; background-color: #d9d9d9;';
+      const html = [
+        `<table><tr><th style="${th}">H1</th><th style="${th}">H2</th><th style="${th}">H3</th><th style="${th}">H4</th></tr>`,
+        '<tr><td>a</td><td>b</td><td>c</td><td>d</td></tr></table>',
+      ].join('\n');
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['H1 H2 H3 H4 a b c d'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('<table>');
+      expect(html).toContain('H1');
+      expect(html).toContain('H4');
+      // The invisible white-on-light-grey combination is replaced with a
+      // readable foreground; the background color is preserved.
+      expect(html).not.toMatch(/color:\s*#ffffff;\s*background-color:\s*#d9d9d9/);
+      const thMatch = html.match(/<th style="([^"]*)"/);
+      expect(thMatch).not.toBeNull();
+      expect(thMatch![1]).toContain('background-color:#d9d9d9');
+      expect(thMatch![1]).not.toContain('color:#ffffff');
+    }).toPass({ timeout: 15_000 });
+  });
+
+  test('PDF export contains no visible clipboard metadata', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const html = [
+        '<!--StartFragment-->',
+        '<p style="font-family: Arial, sans-serif; font-size: 14pt;"><strong>Exported</strong> document</p>',
+        '<!--EndFragment-->',
+      ].join('\n');
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['Exported document'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    // The preview (what the PDF rasterizes) has no markers and no raw markup.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).not.toContain('StartFragment');
+      expect(html).not.toContain('EndFragment');
+      expect(html).not.toContain('&lt;p');
+      expect(html).toContain('Exported');
+    }).toPass({ timeout: 15_000 });
+
+    // The derived title is clean text, so the PDF's title line is readable.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      const titleMatch = html.match(/<h1 class="doc-title">([^<]*)<\/h1>/);
+      expect(titleMatch).not.toBeNull();
+      expect(titleMatch![1]).not.toContain('<');
+      expect(titleMatch![1]).not.toContain('Fragment');
+    }).toPass({ timeout: 15_000 });
+
+    // The downloaded PDF builds successfully with the cleaned document.
+    const pdf = await downloadPdf(page);
+    expect(pdf.length).toBeGreaterThan(1000);
+    expect(pdf.subarray(0, 5)).toEqual(Buffer.from('%PDF-'));
+  });
 });
 
 /** Salted hashes (two salts + non-white count) of a strip of a decoded image. */

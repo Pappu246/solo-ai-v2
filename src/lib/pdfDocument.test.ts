@@ -10,6 +10,7 @@ import {
   contentBoxMm,
   planPageSlices,
   PAGE_DIMS_MM,
+  deriveTitle,
 } from './pdfDocument';
 
 describe('contentBoxMm', () => {
@@ -200,5 +201,41 @@ describe('planPageSlices', () => {
     // Total coverage equals the document height exactly.
     const total = slices.reduce((sum, s) => sum + (s.endPx - s.startPx), 0);
     expect(total).toBe(docHeightPx);
+  });
+});
+
+describe('deriveTitle', () => {
+  it('uses the first markdown heading when present', () => {
+    expect(deriveTitle('## Meeting notes\n\nbody')).toBe('Meeting notes');
+  });
+
+  it('falls back to the first non-empty line for plain text', () => {
+    expect(deriveTitle('Hello world\nmore')).toBe('Hello world');
+  });
+
+  it('strips clipboard fragment markers from the title', () => {
+    const md = '<!--StartFragment--><p style="font-family: Arial, sans-serif;">Hello clipboard</p><!--EndFragment-->';
+    const title = deriveTitle(md);
+    expect(title).not.toContain('StartFragment');
+    expect(title).not.toContain('EndFragment');
+    expect(title).not.toContain('<');
+    expect(title).toContain('Hello clipboard');
+  });
+
+  it('strips HTML tags so pasted markup never becomes the title', () => {
+    const title = deriveTitle('<p style="font-family: Arial, sans-serif; font-size: 14pt;"><strong>Hello</strong> clipboard</p>');
+    expect(title).not.toContain('<');
+    expect(title).not.toContain('>');
+    expect(title).toContain('Hello');
+    expect(title).toContain('clipboard');
+  });
+
+  it('falls back when the content is only markup', () => {
+    expect(deriveTitle('<!--StartFragment--><!--EndFragment-->')).toBe('Document');
+  });
+
+  it('returns the fallback for empty input', () => {
+    expect(deriveTitle('')).toBe('Document');
+    expect(deriveTitle('   ')).toBe('Document');
   });
 });

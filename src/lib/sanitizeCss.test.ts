@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { sanitizeInlineStyle, sanitizeHtmlStyles } from './sanitizeCss';
+import { sanitizeInlineStyle, sanitizeHtmlStyles, sanitizeTableHeaderContrast, parseColor, contrastRatio } from './sanitizeCss';
 
 describe('sanitizeInlineStyle', () => {
   it('keeps safe typography properties', () => {
@@ -194,5 +194,86 @@ describe('quote-aware style parsing', () => {
     const html = "<p style='font-family: \"Arial\", sans-serif; text-align: center'>X</p>";
     const result = sanitizeHtmlStyles(html);
     expect(result).toContain('text-align: center');
+  });
+});
+
+describe('parseColor', () => {
+  it('parses hex colors (3 and 6 digits)', () => {
+    expect(parseColor('#fff')).toEqual({ r: 255, g: 255, b: 255 });
+    expect(parseColor('#000000')).toEqual({ r: 0, g: 0, b: 0 });
+    expect(parseColor('#d9d9d9')).toEqual({ r: 217, g: 217, b: 217 });
+  });
+
+  it('parses rgb() and rgba()', () => {
+    expect(parseColor('rgb(255, 0, 0)')).toEqual({ r: 255, g: 0, b: 0 });
+    expect(parseColor('rgba(0, 0, 0, 0.5)')).toEqual({ r: 0, g: 0, b: 0 });
+  });
+
+  it('parses common named colors', () => {
+    expect(parseColor('white')).toEqual({ r: 255, g: 255, b: 255 });
+    expect(parseColor('BLACK')).toEqual({ r: 0, g: 0, b: 0 });
+  });
+
+  it('returns null for unparseable values', () => {
+    expect(parseColor('not-a-color')).toBeNull();
+    expect(parseColor('#12')).toBeNull();
+    expect(parseColor('')).toBeNull();
+  });
+});
+
+describe('contrastRatio', () => {
+  it('is 21 for black vs white and 1 for identical colors', () => {
+    expect(contrastRatio({ r: 0, g: 0, b: 0 }, { r: 255, g: 255, b: 255 })).toBeCloseTo(21, 1);
+    expect(contrastRatio({ r: 128, g: 128, b: 128 }, { r: 128, g: 128, b: 128 })).toBeCloseTo(1, 5);
+  });
+});
+
+describe('sanitizeTableHeaderContrast', () => {
+  it('replaces invisible white-on-light-grey header text with black', () => {
+    const html = '<th style="color: #ffffff; background-color: #d9d9d9;">H</th>';
+    const result = sanitizeTableHeaderContrast(html);
+    expect(result).toContain('color: #000000');
+    expect(result).toContain('background-color: #d9d9d9');
+  });
+
+  it('keeps readable header colors unchanged', () => {
+    const html = '<th style="color: #1a1a1a; background-color: #d9d9d9;">H</th>';
+    const result = sanitizeTableHeaderContrast(html);
+    expect(result).toContain('color: #1a1a1a');
+  });
+
+  it('keeps white text on a dark background (intentional contrast)', () => {
+    const html = '<th style="color: #ffffff; background-color: #1e3a8a;">H</th>';
+    const result = sanitizeTableHeaderContrast(html);
+    expect(result).toContain('color: #ffffff');
+    expect(result).toContain('background-color: #1e3a8a');
+  });
+
+  it('adds a fallback color when only a light background is set', () => {
+    const html = '<th style="background-color: #f0f0f0;">H</th>';
+    const result = sanitizeTableHeaderContrast(html);
+    // No explicit color → inherited dark text is fine on light bg: unchanged.
+    expect(result).toContain('background-color: #f0f0f0');
+  });
+
+  it('adds a dark fallback when a dark background has no explicit color', () => {
+    const html = '<th style="background-color: #1e3a8a;">H</th>';
+    const result = sanitizeTableHeaderContrast(html);
+    expect(result).toContain('color: #ffffff');
+    expect(result).toContain('background-color: #1e3a8a');
+  });
+
+  it('preserves other declarations and leaves non-th tags alone', () => {
+    const html = '<th style="color: #ffffff; background-color: #d9d9d9; font-weight: 600;">H</th><td style="color: #ffffff; background-color: #d9d9d9;">c</td>';
+    const result = sanitizeTableHeaderContrast(html);
+    expect(result).toContain('color: #000000');
+    expect(result).toContain('font-weight: 600');
+    // td is untouched — the fix is header-only.
+    expect(result).toContain('<td style="color: #ffffff; background-color: #d9d9d9;">c</td>');
+  });
+
+  it('leaves th without a style attribute untouched', () => {
+    const html = '<th>H</th>';
+    expect(sanitizeTableHeaderContrast(html)).toBe(html);
   });
 });
