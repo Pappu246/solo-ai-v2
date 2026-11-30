@@ -15,6 +15,42 @@ export function escapeHtml(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+/** Named HTML entities decoded for plain-text extraction (titles, filenames). */
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", '#39': "'", nbsp: ' ',
+  hellip: '…', mdash: '—', ndash: '–', copy: '©', reg: '®', trade: '™',
+  times: '×', divide: '÷', plusmn: '±', deg: '°', euro: '€', pound: '£',
+  yen: '¥', cent: '¢', sect: '§', para: '¶', laquo: '«', raquo: '»',
+  bull: '•', middot: '·', lsquo: '‘', rsquo: '’',
+  ldquo: '“', rdquo: '”',
+};
+
+/**
+ * Decode HTML entities to plain text for text extraction (titles, headings).
+ *
+ * Handles named entities (`&amp;`, `&nbsp;`, …) and numeric entities
+ * (`&#39;`, `&#x27;`). Unknown named entities are left untouched rather than
+ * dropped, so unusual markup is never silently mangled. A single pass is
+ * applied: `&amp;lt;` decodes to `&lt;` (the literal text the source meant),
+ * never to `<`.
+ */
+export function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (m, body: string) => {
+    if (body.startsWith('#')) {
+      const hex = body.startsWith('#x') || body.startsWith('#X');
+      const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff || Number.isNaN(code)) return m;
+      try {
+        return String.fromCodePoint(code);
+      } catch {
+        return m;
+      }
+    }
+    const named = NAMED_ENTITIES[body.toLowerCase()];
+    return named !== undefined ? named : m;
+  });
+}
+
 /**
  * URL transform for react-markdown.
  *
@@ -113,7 +149,8 @@ th { background: #f0f0f0; font-weight: 600; }
 tr, img, pre, blockquote { break-inside: avoid; } thead { display: table-header-group; } h1, h2, h3, h4 { break-after: avoid; }
 img { max-width: 100%; height: auto; }
 hr { border: 0; border-top: 1px solid #ccc; margin: 10pt 0; }
-.katex-display { margin: 8pt 0; overflow: hidden; }
+/* overflow stays visible: KaTeX clips wide display math itself; hiding it here would silently cut long equations. */
+.katex-display { margin: 8pt 0; }
 `;
 
 /**

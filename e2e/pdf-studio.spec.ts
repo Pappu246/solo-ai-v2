@@ -1659,6 +1659,126 @@ test.describe('PDF Studio', () => {
     expect(pdf.length).toBeGreaterThan(1000);
     expect(pdf.subarray(0, 5)).toEqual(Buffer.from('%PDF-'));
   });
+
+  test('ACCEPTANCE: the acceptance-test document gets a clean, non-duplicated title', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    // The exact acceptance-test document: one-line pasted HTML with an
+    // encoded ampersand in the second heading and body text after it.
+    const acceptanceDoc =
+      '<h1>SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST</h1>' +
+      '<h2>Quarterly Research &amp; Product Report</h2>' +
+      '<p>Test body content for the acceptance run.</p>';
+    await editor(page).click();
+    await page.evaluate(async (html: string) => {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST'], { type: 'text/plain' }),
+      })]);
+    }, acceptanceDoc);
+    await page.keyboard.press('Control+v');
+
+    // The derived title is exactly the first heading — no tag-stripped
+    // concatenation, no entities, no mid-word truncation.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      const titleMatch = html.match(/<h1 class="doc-title">([^<]*)<\/h1>/);
+      expect(titleMatch).not.toBeNull();
+      expect(titleMatch![1]).toBe('SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST');
+      expect(titleMatch![1]).not.toContain('&amp;');
+      expect(titleMatch![1]).not.toContain('Quarterly');
+      expect(titleMatch![1].endsWith('Te')).toBe(false);
+    }).toPass({ timeout: 15_000 });
+
+    // The title is not duplicated as a body heading, and the body keeps the
+    // second heading with the entity rendered as a real ampersand.
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html.match(/<h1 class="doc-title">/g)).toHaveLength(1);
+      expect(html).not.toContain('<h1>SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST</h1>');
+      expect(html).toContain('<h2>Quarterly Research &amp; Product Report</h2>');
+      expect(html).toContain('Test body content for the acceptance run.');
+    }).toPass({ timeout: 15_000 });
+
+    // The rendered heading shows a real ampersand (not the literal entity).
+    const h2Text = await page.frameLocator('iframe[title="Document preview"]').locator('h2').first().innerText();
+    expect(h2Text).toBe('Quarterly Research & Product Report');
+
+    // The exported PDF still builds.
+    const pdf = await downloadPdf(page);
+    expect(pdf.length).toBeGreaterThan(1000);
+    expect(pdf.subarray(0, 5)).toEqual(Buffer.from('%PDF-'));
+  });
+
+  test('ACCEPTANCE: entity-encoded text never leaks entities into the title or body', async ({ page, app, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).click();
+    await page.evaluate(async () => {
+      const html = '<h1>Report &#39;A&#39; &amp; Notes</h1><p>Value is 5 &lt; 10 &amp;&amp; true.</p>';
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html': new Blob([html], { type: 'text/html' }),
+        'text/plain': new Blob(['Report A & Notes'], { type: 'text/plain' }),
+      })]);
+    });
+    await page.keyboard.press('Control+v');
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      const titleMatch = html.match(/<h1 class="doc-title">([^<]*)<\/h1>/);
+      expect(titleMatch).not.toBeNull();
+      // The source holds a properly encoded ampersand (never a double-encoded
+      // &amp;amp;, which would render as a visible literal entity).
+      expect(titleMatch![1]).toBe("Report 'A' &amp; Notes");
+      expect(titleMatch![1]).not.toContain('&amp;amp;');
+      // The body text keeps the entities encoded exactly once in the source.
+      expect(html).toContain('Value is 5 &lt; 10 &amp;&amp; true.');
+    }).toPass({ timeout: 15_000 });
+
+    // Rendered text shows the real characters — no visible entities.
+    const h1Text = await page.frameLocator('iframe[title="Document preview"]').locator('h1.doc-title').innerText();
+    expect(h1Text).toBe("Report 'A' & Notes");
+    const bodyText = await page.frameLocator('iframe[title="Document preview"]').locator('p').first().innerText();
+    expect(bodyText).toBe('Value is 5 < 10 && true.');
+  });
+
+  test('A3 and Legal page sizes render and export', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Sized Document\n\nContent for the page-size check.');
+
+    for (const [label, widthMm] of [['A3', '297mm'], ['Legal', '215.9mm']] as const) {
+      await page.getByRole('combobox').first().selectOption(label);
+
+      // The preview page box matches the selected page width.
+      await expect(async () => {
+        const width = await page.evaluate(() => {
+          const el = document.querySelector('.rounded-md.bg-white');
+          return el ? (el as HTMLElement).style.width : '';
+        });
+        expect(width).toBe(widthMm);
+      }).toPass({ timeout: 15_000 });
+
+      // The preview renders the document for this page size.
+      await expect(async () => {
+        const html = await previewHtml(page);
+        expect(html).toContain('Sized Document');
+        expect(html).toContain('Content for the page-size check.');
+      }).toPass({ timeout: 15_000 });
+
+      // The PDF downloads successfully.
+      const pdf = await downloadPdf(page);
+      expect(pdf.length).toBeGreaterThan(1000);
+      expect(pdf.subarray(0, 5)).toEqual(Buffer.from('%PDF-'));
+    }
+
+    // Back to A4 for the rest of the suite's assumptions.
+    await page.getByRole('combobox').first().selectOption('A4');
+  });
 });
 
 /** Salted hashes (two salts + non-white count) of a strip of a decoded image. */

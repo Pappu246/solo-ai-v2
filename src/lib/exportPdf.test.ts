@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml } from './exportPdf';
+import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml, decodeHtmlEntities } from './exportPdf';
 
 const msgs = (assistant: string) => [
   { role: 'user' as const, content: 'आज की खबर <b>bold</b> & more', model_name: null, model: null },
@@ -164,5 +164,32 @@ describe('fragment markers in the render pipeline', () => {
     const html = await renderMarkdownToHtml(md);
     expect(html).toContain('Hello clipboard');
     expect(html).not.toContain('StartFragment');
+  });
+});
+
+describe('decodeHtmlEntities', () => {
+  it('decodes common named entities', () => {
+    expect(decodeHtmlEntities('Research &amp; Development')).toBe('Research & Development');
+    expect(decodeHtmlEntities('a &lt; b &gt; c')).toBe('a < b > c');
+    expect(decodeHtmlEntities('say &quot;hi&quot;')).toBe('say "hi"');
+    expect(decodeHtmlEntities('it&#39;s')).toBe("it's");
+    expect(decodeHtmlEntities('a&nbsp;b')).toBe('a b');
+  });
+
+  it('decodes numeric entities (decimal and hex)', () => {
+    expect(decodeHtmlEntities('&#8212; end')).toBe('— end');
+    expect(decodeHtmlEntities('&#x2014; end')).toBe('— end');
+  });
+
+  it('leaves unknown entities untouched', () => {
+    expect(decodeHtmlEntities('&unknownentity;')).toBe('&unknownentity;');
+  });
+
+  it('decodes exactly one pass (no double decoding)', () => {
+    expect(decodeHtmlEntities('&amp;lt;')).toBe('&lt;');
+  });
+
+  it('leaves a bare ampersand without a semicolon alone', () => {
+    expect(decodeHtmlEntities('A & B')).toBe('A & B');
   });
 });

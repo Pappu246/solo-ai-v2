@@ -1,6 +1,6 @@
-import { renderMarkdownToHtml, escapeHtml } from './exportPdf';
+import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFragmentMarkers } from './exportPdf';
 
-export type PdfPage = 'a4' | 'letter';
+export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
 export type PdfFont = 'sans' | 'serif' | 'mono';
 
 export interface PdfTemplate {
@@ -24,10 +24,12 @@ export const PDF_FONTS: { id: PdfFont; label: string }[] = [
 export const PDF_PAGES: { id: PdfPage; label: string }[] = [
   { id: 'a4', label: 'A4' },
   { id: 'letter', label: 'Letter' },
+  { id: 'a3', label: 'A3' },
+  { id: 'legal', label: 'Legal' },
 ];
 
 /** Screen width (px at 96dpi) of each page, used to size the render canvas. */
-export const PAGE_WIDTH_PX: Record<PdfPage, number> = { a4: 794, letter: 816 };
+export const PAGE_WIDTH_PX: Record<PdfPage, number> = { a4: 794, letter: 816, a3: 1123, legal: 816 };
 
 const FONT_STACK: Record<PdfFont, string> = {
   sans: "system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans Devanagari', 'Nirmala UI', Mangal, Arial, sans-serif",
@@ -36,7 +38,13 @@ const FONT_STACK: Record<PdfFont, string> = {
 };
 
 export function buildDocumentCss(t: PdfTemplate): string {
-  const size = t.page === 'letter' ? '8.5in 11in' : 'A4';
+  const PAGE_SIZES: Record<PdfPage, string> = {
+    a4: 'A4',
+    letter: '8.5in 11in',
+    a3: 'A3',
+    legal: '8.5in 14in',
+  };
+  const size = PAGE_SIZES[t.page];
   return `
 @page { size: ${size}; margin: ${t.margin}mm; }
 * { box-sizing: border-box; }
@@ -72,7 +80,8 @@ thead { display: table-header-group; }
 tr, img, pre, blockquote { break-inside: avoid; }
 img { max-width: 100%; height: auto; }
 hr { border: 0; border-top: 1px solid #ccc; margin: 12pt 0; }
-.katex-display { margin: 8pt 0; overflow: hidden; }
+/* overflow stays visible: KaTeX clips wide display math itself; hiding it here would silently cut long equations. */
+.katex-display { margin: 8pt 0; }
 .doc-footer { color: #888; font-size: 8.5pt; margin-top: 18pt; padding-top: 6pt; border-top: 1px solid #eee; }
 `;
 }
@@ -89,7 +98,10 @@ export async function buildDocumentBodyHtml(
     `<h1 class="doc-title">${escapeHtml(title)}</h1>` +
     (template.subtitle ? `<p class="doc-subtitle">${escapeHtml(template.subtitle)}</p>` : '') +
     `<div class="doc-rule"></div>`;
-  const content = body ? `<div class="body">${await renderMarkdownToHtml(body)}</div>` : '';
+  const renderedBody = body ? await renderMarkdownToHtml(body) : '';
+  // Drop a leading H1 that repeats the title so the title is never printed
+  // twice at the top of the document.
+  const content = body ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
   const footer = template.footer
     ? `<div class="doc-footer">${escapeHtml(template.footer)}</div>`
     : '';
@@ -155,27 +167,74 @@ export async function loadKatexCssUrl(): Promise<string | undefined> {
 }
 
 /**
+ * Normalize text for title-vs-heading comparison: decode entities, drop tags
+ * (with separator), collapse whitespace and case.
+ */
+function normalizeForCompare(s: string): string {
+  return decodeHtmlEntities(s)
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Remove a leading `<h1>` from the rendered body when its text is the same
+ * as the document title — the title block already renders it, so keeping the
+ * heading would duplicate it at the top of the document. Only an exact
+ * (normalized) match is removed; a different first heading always stays.
+ */
+function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
+  const normalizedTitle = normalizeForCompare(title);
+  if (!normalizedTitle) return bodyHtml;
+  const m = bodyHtml.match(/^\s*<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+  if (!m || normalizeForCompare(m[1]) !== normalizedTitle) return bodyHtml;
+  return bodyHtml.slice(m[0].length).replace(/^\s+/, '');
+}
+
+/**
+ * Truncate to at most `max` characters on a word boundary — never mid-word,
+ * so no half-word fragments (e.g. "Te") leak into the visible title.
+ */
+function truncateWords(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.lastIndexOf(' ', max);
+  return (cut > 0 ? s.slice(0, cut) : s.slice(0, max)).trim();
+}
+
+/**
  * Derive a document title from its content when the user leaves the title
- * blank: the first markdown heading, then the first non-empty line, truncated
- * to a readable length.
+ * blank: the first markdown heading, then the first HTML heading, then the
+ * first non-empty line, truncated to a readable length.
  *
- * HTML (pasted from ChatGPT/web, possibly wrapped in clipboard fragment
- * markers) is stripped from the candidate so raw markup never becomes the
- * visible document title.
+ * Pasted HTML (ChatGPT/web/Word copy, possibly wrapped in clipboard fragment
+ * markers) is handled carefully so raw markup never becomes the visible title:
+ *   - The first HTML heading's *text* is used — not the raw markup — so
+ *     adjacent elements never concatenate without separation.
+ *   - HTML entities are decoded (`&amp;` → `&`) so the title never shows
+ *     encoded markup.
+ *   - Truncation happens on a word boundary, never mid-word.
  */
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
   const text = (markdown || '').trim();
   if (!text) return fallback;
-  const heading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
-  const candidate = (heading?.[1] || text.split('\n').find(l => l.trim()) || '')
-    // Strip clipboard boundary markers and HTML tags/comments so pasted
-    // markup is never shown as the title text.
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<[^>]*>/g, '')
-    .replace(/[#*_`>\]]/g, '')
+
+  // Candidate sources, best first: markdown heading → HTML heading → first line.
+  const mdHeading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const markerStripped = stripClipboardFragmentMarkers(text);
+  const htmlHeading = markerStripped.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? text.split('\n').find(l => l.trim()) ?? '';
+
+  const clean = decodeHtmlEntities(candidate)
+    // Strip any remaining tags/comments. Tags become spaces so adjacent
+    // element text never concatenates without separation.
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    // Drop markdown emphasis/heading markers that leaked into the candidate.
+    .replace(/[#*_`>]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return candidate ? candidate.slice(0, 80) : fallback;
+  return clean ? truncateWords(clean, 80) : fallback;
 }
 
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
@@ -239,6 +298,8 @@ export async function replaceMermaidBlocks(markdown: string): Promise<string> {
 export const PAGE_DIMS_MM: Record<PdfPage, { width: number; height: number }> = {
   a4: { width: 210, height: 297 },
   letter: { width: 215.9, height: 279.4 },
+  a3: { width: 297, height: 420 },
+  legal: { width: 215.9, height: 355.6 },
 };
 
 /** CSS pixels per millimetre at 96dpi — the unit bridge between screen and PDF. */

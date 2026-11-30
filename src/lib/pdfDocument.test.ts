@@ -11,6 +11,7 @@ import {
   planPageSlices,
   PAGE_DIMS_MM,
   deriveTitle,
+  buildDocumentBodyHtml,
 } from './pdfDocument';
 
 describe('contentBoxMm', () => {
@@ -33,6 +34,15 @@ describe('contentBoxMm', () => {
     expect(contentBoxMm('a4', 24).contentHeightMm).toBe(249);
     expect(contentBoxMm('letter', 16).contentWidthMm).toBe(215.9 - 32);
     expect(contentBoxMm('letter', 16).contentHeightMm).toBe(279.4 - 32);
+  });
+
+  it('supports A3 and Legal page sizes', () => {
+    expect(PAGE_DIMS_MM.a3).toEqual({ width: 297, height: 420 });
+    expect(PAGE_DIMS_MM.legal).toEqual({ width: 215.9, height: 355.6 });
+    expect(contentBoxMm('a3', 16).contentWidthMm).toBe(297 - 32);
+    expect(contentBoxMm('a3', 16).contentHeightMm).toBe(420 - 32);
+    expect(contentBoxMm('legal', 16).contentWidthMm).toBe(215.9 - 32);
+    expect(contentBoxMm('legal', 16).contentHeightMm).toBe(355.6 - 32);
   });
 });
 
@@ -237,5 +247,65 @@ describe('deriveTitle', () => {
   it('returns the fallback for empty input', () => {
     expect(deriveTitle('')).toBe('Document');
     expect(deriveTitle('   ')).toBe('Document');
+  });
+
+  it('ACCEPTANCE: derives the first HTML heading, not a tag-stripped concatenation', () => {
+    // The exact acceptance-test document: one-line pasted HTML. The old
+    // implementation stripped tags with no separator and produced
+    // "SOLO AI V2 · PDF STUDIO ACCEPTANCE TESTQuarterly Research &amp; Product ReportTe".
+    const doc = '<h1>SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST</h1><h2>Quarterly Research &amp; Product Report</h2><p>Test body content.</p>';
+    const title = deriveTitle(doc);
+    expect(title).toBe('SOLO AI V2 · PDF STUDIO ACCEPTANCE TEST');
+    expect(title).not.toContain('Quarterly');
+    expect(title).not.toContain('&amp;');
+    expect(title).not.toContain('Te');
+  });
+
+  it('ACCEPTANCE: decodes HTML entities in the derived title', () => {
+    const title = deriveTitle('# Research &amp; Development\n\nbody');
+    expect(title).toBe('Research & Development');
+    expect(title).not.toContain('&amp;');
+  });
+
+  it('decodes numeric entities in the derived title', () => {
+    const title = deriveTitle('# Section &#39;A&#39; &amp; &#8212; Part&#x27;B&#x27;');
+    expect(title).toContain('Section \'A\' & — Part\'B\'');
+  });
+
+  it('keeps adjacent elements separated when falling back to the first line', () => {
+    const title = deriveTitle('<p>Hello</p><p>World</p>');
+    expect(title).toBe('Hello World');
+  });
+
+  it('truncates on a word boundary, never mid-word', () => {
+    const long = 'word '.repeat(30).trim(); // 145 chars
+    const title = deriveTitle(`# ${long}`);
+    expect(title.length).toBeLessThanOrEqual(80);
+    expect(title).toMatch(/^word( word)*$/);
+    expect(title.endsWith('Te')).toBe(false);
+  });
+});
+
+describe('buildDocumentBodyHtml title de-duplication', () => {
+  const template = (title: string) =>
+    ({ page: 'a4' as const, margin: 16, font: 'sans' as const, accent: '#4f46e5', title });
+
+  it('removes a leading H1 that repeats the title', async () => {
+    const html = await buildDocumentBodyHtml('# Quarterly Research & Product Report\n\nBody paragraph.', template('Quarterly Research & Product Report'));
+    expect(html).toContain('<h1 class="doc-title">Quarterly Research &amp; Product Report</h1>');
+    // The body heading is gone — the title appears exactly once.
+    expect(html).not.toContain('<h1>Quarterly Research &amp; Product Report</h1>');
+    expect(html).toContain('Body paragraph.');
+  });
+
+  it('keeps a different first heading', async () => {
+    const html = await buildDocumentBodyHtml('# Actual Heading\n\nBody.', template('Some Title'));
+    expect(html).toContain('<h1 class="doc-title">Some Title</h1>');
+    expect(html).toContain('<h1>Actual Heading</h1>');
+  });
+
+  it('does not de-duplicate a heading whose text only partially matches the title', async () => {
+    const html = await buildDocumentBodyHtml('# Quarterly Report\n\nBody.', template('Quarterly Research Report'));
+    expect(html).toContain('<h1>Quarterly Report</h1>');
   });
 });

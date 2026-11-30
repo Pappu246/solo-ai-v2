@@ -21,6 +21,7 @@ import {
   deriveTitle,
   loadKatexCssUrl,
   withPreviewPageGuides,
+  PAGE_DIMS_MM,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
@@ -609,14 +610,14 @@ export function PdfTool() {
           <div className="flex-1 min-h-0 overflow-auto bg-fg-subtle/10 p-4">
             <div
               className="mx-auto rounded-md bg-white shadow-lg"
-              style={{
-                // The preview shows the same page box as the PDF: a fixed
-                // page width with the selected margins around the content
-                // area, so the preview content width always equals the PDF
-                // content width (consistent dimensions at any panel size).
-                width: page === 'letter' ? '215.9mm' : '210mm',
-                padding: `${margin}mm`,
-              }}
+                style={{
+                  // The preview shows the same page box as the PDF: a fixed
+                  // page width with the selected margins around the content
+                  // area, so the preview content width always equals the PDF
+                  // content width (consistent dimensions at any panel size).
+                  width: `${PAGE_DIMS_MM[page].width}mm`,
+                  padding: `${margin}mm`,
+                }}
             >
               <iframe
                 ref={previewFrame}
