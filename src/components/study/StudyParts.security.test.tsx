@@ -9,6 +9,11 @@
  * (react-markdown without rehype-raw, safeHref, KaTeX with trust off) on the
  * kind of text a hostile caption or a model echo could produce, and assert that
  * nothing executable reaches the document.
+ *
+ * URLs pass two independent layers: react-markdown's default urlTransform and
+ * safeHref (http/https only). Mutation checks: making the sink inject raw HTML
+ * fails the element and URL tests; removing BOTH URL layers fails the URL test
+ * (either layer alone keeps it green — defence in depth, by design).
  */
 import { describe, expect, it } from 'vitest';
 import { render, waitFor } from '@testing-library/react';
@@ -24,6 +29,11 @@ const HOSTILE = [
   '<iframe src="javascript:window.__pwned=7"></iframe>',
   '<a href="javascript:window.__pwned=8">raw link</a>',
   '$\\href{javascript:window.__pwned=9}{math link}$',
+  '[data link](data:text/html;base64,PHNjcmlwdD53aW5kb3cuX19wd25lZD0xMDwvc2NyaXB0Pg==)',
+  '[vb link](vbscript:msgbox(11))',
+  '[mixed case](JaVaScRiPt:window.__pwned=12)',
+  '[control chars](java\tscript:window.__pwned=13)',
+  '[a safe link](https://example.com/notes)',
   'Real maths stays: if a < b and x<5 then y > 2',
 ].join('\n\n');
 
@@ -47,12 +57,16 @@ describe('Study notes renderer (the only HTML sink for transcript-derived text)'
     expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined();
   }, 15000);
 
-  it('never emits a javascript: URL in any href or src', async () => {
+  it('only emits http(s) URLs: no javascript:, data:, vbscript: or any other scheme', async () => {
     const container = await renderHostile();
-    for (const el of container.querySelectorAll('[href], [src]')) {
-      const url = (el.getAttribute('href') ?? el.getAttribute('src') ?? '').trim().toLowerCase();
-      expect(url.startsWith('javascript:'), `${el.tagName} ${url}`).toBe(false);
+    const urls = [...container.querySelectorAll('[href], [src]')].map((el) => el.getAttribute('href') ?? el.getAttribute('src') ?? '');
+    for (const raw of urls) {
+      // Resolve exactly as the browser would; an allow-list, not a deny-list of bad schemes.
+      const protocol = new URL(raw, 'https://app.example/').protocol;
+      expect(['http:', 'https:'], `unsafe URL ${raw}`).toContain(protocol);
     }
+    // The legitimate link survives, so the check above is not passing vacuously.
+    expect(urls).toContain('https://example.com/notes');
   }, 15000);
 
   it('keeps real comparisons as visible text', async () => {
