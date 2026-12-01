@@ -17,7 +17,7 @@
  *     text: math, Unicode, tables, no blank pages, no duplicated content.
  */
 import { test, expect } from './support/fixtures';
-import type { Page, Locator } from '@playwright/test';
+import type { Page, Locator, BrowserContext } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -418,15 +418,34 @@ function tinyPng(): Buffer {
 }
 
 /**
- * A visible 50×50 RGBA PNG (solid red). Unlike the 1×1 `tinyPng`, this is
- * large enough for Chromium's print engine to embed as a real image XObject
- * in the generated PDF — a 1×1 pixel image is invisible and gets dropped.
+ * A visible 50×50 RGBA PNG (solid red). Used for image XObject assertions.
  */
 function smallPng(): Buffer {
   return Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAAV0lEQVR4nO3PQQ0AIBDAMDThXwCuQAbLpY/913X2vhNavwdAQOKB1AKpBVILpBZILZBaILVAaoHUAqkFUgukFkgtkFogtUBqgdQCqQVSC6QWSC2QWmMgD3/cLSiS6L/aAAAAAElFTkSuQmCC',
     'base64',
   );
+}
+
+/**
+ * Serve a small PNG over HTTP at a fixed URL via `context.route()`, returning
+ * the HTTP URL to use in markdown/images.
+ *
+ * Chromium's headless print engine does not embed `data:` URL images as image
+ * XObjects in the generated PDF — data URLs are handled internally and never
+ * cross the network stack the print engine hooks into. Serving the image over
+ * HTTP via a context route lets the print engine embed it as a real XObject.
+ */
+async function serveTestImage(context: BrowserContext): Promise<string> {
+  const url = 'http://pdf-studio-test.test/img.png';
+  await context.route(url, (route) => {
+    route.fulfill({
+      status: 200,
+      contentType: 'image/png',
+      body: smallPng(),
+    });
+  });
+  return url;
 }
 
 /**
@@ -913,7 +932,9 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    const imgDataUrl = `data:image/png;base64,${smallPng().toString('base64')}`;
+    // Serve the test image over HTTP — Chromium's print engine embeds
+    // HTTP-served images as XObjects but drops data: URL images.
+    const imgUrl = await serveTestImage(page.context());
     const longSections: string[] = [];
     for (let i = 1; i <= 40; i++) {
       longSections.push(
@@ -933,7 +954,7 @@ test.describe('PDF Studio', () => {
       + 'नमस्ते दुनिया — हिंदी और यूनिकोड परीक्षण।\n\n'
       + '## Table\n\n'
       + '| Item | Value |\n| --- | --- |\n| Row A | 1 |\n| Row B | 2 |\n\n'
-      + `![diagram](${imgDataUrl})\n\n`
+      + `![diagram](${imgUrl})\n\n`
       + longSections.join('\n'),
     );
 
@@ -2045,10 +2066,12 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    const imgDataUrl = `data:image/png;base64,${smallPng().toString('base64')}`;
+    // Serve the test image over HTTP — Chromium's print engine embeds
+    // HTTP-served images as XObjects but drops data: URL images.
+    const imgUrl = await serveTestImage(page.context());
     await editor(page).fill(
       '## Sharp Output\n\nText content for sharpness verification.\n\n'
-      + `![diagram](${imgDataUrl})\n`,
+      + `![diagram](${imgUrl})\n`,
     );
     const buffer = await printPdf(page);
     const analysis = await analyzePdf(buffer);
