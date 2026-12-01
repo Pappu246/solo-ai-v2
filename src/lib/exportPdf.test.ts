@@ -249,8 +249,9 @@ describe('stripUnsafeHtmlElements', () => {
     expect(out).toContain('Styled');
   });
 
-  it('removes SVG-namespace elements (fix: DOMParser reinterpretation)', () => {
-    // DOMParser creates SVG elements in the SVG namespace. A <script> inside
+  it('removes SVG-namespace elements (fix: parse5 namespace tracking)', () => {
+    // parse5 creates SVG elements in the SVG namespace. A <script> inside
+    // SVG would survive tag-based removal if we only checked tag names.
     // <svg> is NOT matched by querySelectorAll('script') because it is in the
     // SVG namespace. The allow-list approach removes the entire <svg> element.
     const html = '<p>Safe</p><svg><script>alert(1)</script></svg><p>More</p>';
@@ -262,7 +263,7 @@ describe('stripUnsafeHtmlElements', () => {
     expect(out).not.toContain('alert');
   });
 
-  it('removes MathML-namespace elements (fix: DOMParser reinterpretation)', () => {
+  it('removes MathML-namespace elements (fix: parse5 namespace tracking)', () => {
     const html = '<p>Safe</p><math><mtext><script>alert(1)</script></mtext></math><p>More</p>';
     const out = stripUnsafeHtmlElements(html);
     expect(out).toContain('Safe');
@@ -289,13 +290,12 @@ describe('stripUnsafeHtmlElements', () => {
     expect(out).not.toContain('alert');
   });
 
-  it('pre-strips on* attributes before DOMParser to avoid CSP violations', () => {
-    // DOMParser.parseFromString fires CSP `script-src-attr inline` violations
-    // while parsing markup that contains inline event handlers, even though
-    // the parsed document is inert. The function must strip on* attributes
-    // from the raw HTML string BEFORE handing it to DOMParser so the browser
-    // parser never sees them. This test guards against regressions where
-    // handlers are only removed from the DOM after parsing (too late).
+  it('strips on* attributes via parse5 to avoid CSP violations', () => {
+    // parse5 is a pure-JS HTML parser that does not invoke the browser's HTML
+    // parser, so it never fires CSP `script-src-attr inline` violations while
+    // parsing markup that contains inline event handlers. The allow-list
+    // sanitizer removes on* attributes from the parsed tree. This test guards
+    // against regressions where handlers survive in the output.
     const html = '<img src="x" onerror="alert(1)"><p onclick="alert(2)">Safe</p><svg onload="alert(3)"><circle/></svg>';
     const out = stripUnsafeHtmlElements(html);
     expect(out).not.toContain('onerror');
@@ -335,7 +335,7 @@ describe('stripUnsafeHtmlElements', () => {
   });
 
   it('removes unsafe elements with whitespace in tag names (fix: regex bypass)', () => {
-    // DOMParser handles malformed markup robustly; the allow-list ensures
+    // parse5 handles malformed markup robustly; the allow-list ensures
     // no unsafe element survives regardless of attribute values or whitespace.
     const html = '<p>Safe</p><script  >alert(1)</script ><p>More</p>';
     const out = stripUnsafeHtmlElements(html);

@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
+import { parseFragment, serialize } from 'parse5';
 import type { Message } from '../types';
 import { normalizeMathDelimiters } from './markdown';
 import { normalizeTaskLists } from './documentEdit';
@@ -346,15 +347,14 @@ export function stripClipboardFragmentMarkers(html: string): string {
  * rehype-sanitize runs afterwards as defense-in-depth with its own schema.
  */
 export function stripUnsafeHtmlElements(html: string): string {
-  // Strip inline event-handler attributes (on*) from the raw HTML string
-  // BEFORE handing it to DOMParser. The browser's HTML parser fires CSP
-  // `script-src-attr inline` violations while parsing markup that contains
-  // inline handlers — even though the parsed document is inert and the
-  // allow-list below would remove the attributes anyway. Pre-stripping
-  // prevents the parser from ever seeing them. The allow-list sanitizer
-  // below still runs as defense-in-depth.
-  const withoutHandlers = html.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  const doc = new DOMParser().parseFromString(withoutHandlers, 'text/html');
+  // Use parse5 (a pure-JS HTML parser) instead of DOMParser. DOMParser fires
+  // browser CSP `script-src-attr inline` violations while parsing markup that
+  // contains inline event handlers — even though the parsed document is inert
+  // and the allow-list below would remove the attributes anyway. parse5 runs
+  // in JS without invoking the browser's HTML parser, so no CSP violations
+  // are triggered. It also avoids the DOMParser reinterpretation concern
+  // (foreign-namespace elements) because parse5 tracks namespaceURI explicitly.
+  const fragment = parseFragment(html);
 
   // Allow-list of safe HTML elements (aligned with rehype-sanitize default schema).
   const SAFE_TAGS = new Set([
@@ -372,32 +372,50 @@ export function stripUnsafeHtmlElements(html: string): string {
     'align', 'valign', 'class',
   ]);
 
-  const body = doc.body;
-  const allEls = Array.from(body.querySelectorAll('*'));
-  for (const el of allEls) {
+  const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+
+  // Walk the tree and sanitize. Returns true if the node should be kept.
+  const sanitizeNode = (node: { nodeName: string; tagName?: string; namespaceURI?: string; attrs?: { name: string; value: string }[]; childNodes: unknown[] }): boolean => {
+    if (node.nodeName === '#text') return true;
+    if (!node.tagName) return false; // comments, processing instructions, etc.
+
     // Remove elements in foreign namespaces (SVG, MathML, etc.) — these
-    // are DOMParser reinterpretation vectors that tag-based removal misses.
-    if (el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
-      el.remove();
-      continue;
+    // are parsing vectors that tag-based removal misses.
+    if (node.namespaceURI && node.namespaceURI !== XHTML_NS) {
+      return false;
     }
     // Remove elements not in the safe allow-list.
-    if (!SAFE_TAGS.has(el.tagName.toLowerCase())) {
-      el.remove();
-      continue;
+    if (!SAFE_TAGS.has(node.tagName.toLowerCase())) {
+      return false;
     }
     // Strip unsafe attributes: event handlers (on*) and anything not in
     // the safe allow-list. Style attributes are kept — sanitizeHtmlStyles
     // validates their values separately.
-    for (const attr of Array.from(el.attributes)) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || !SAFE_ATTRS.has(name) && name !== 'style') {
-        el.removeAttribute(attr.name);
-      }
+    if (node.attrs) {
+      node.attrs = node.attrs.filter(attr => {
+        const name = attr.name.toLowerCase();
+        return !name.startsWith('on') && (SAFE_ATTRS.has(name) || name === 'style');
+      });
     }
-  }
+    // Recurse into children, removing unsafe ones.
+    node.childNodes = node.childNodes.filter(child => {
+      const childNode = child as { nodeName: string };
+      if (childNode.nodeName === '#text') return true;
+      return sanitizeNode(child as never);
+    });
+    return true;
+  };
 
-  return body.innerHTML;
+  // Sanitize top-level children.
+  const sanitizedChildren = fragment.childNodes.filter(child => {
+    const childNode = child as { nodeName: string };
+    if (childNode.nodeName === '#text') return true;
+    return sanitizeNode(child as never);
+  });
+
+  // Rebuild the fragment with sanitized children and serialize.
+  fragment.childNodes = sanitizedChildren;
+  return serialize(fragment);
 }
 
 /**
