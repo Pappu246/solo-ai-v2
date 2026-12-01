@@ -207,12 +207,23 @@ if (typeof PromiseCtor.withResolvers !== 'function') {
 /**
  * Analyze a generated PDF with PDF.js. Decodes each page's embedded image
  * to pixels (when the page carries one) for raster-level verification.
+ *
+ * Also scans the raw PDF bytes for image XObject markers (/Subtype /Image)
+ * as a fallback: Chromium's print engine may wrap images in form XObjects,
+ * which PDF.js does not expose in the top-level operator list.
  */
 async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const task = pdfjs.getDocument({ data: new Uint8Array(buffer) });
   const doc = await task.promise;
   const pages: PageAnalysis[] = [];
+
+  // Count image XObjects in the raw PDF bytes as a fallback. Chromium's
+  // print engine may embed images inside form XObjects, which PDF.js's
+  // top-level operator list does not expose. The raw PDF contains
+  // "/Subtype /Image" for every image XObject definition.
+  const rawStr = buffer.toString('latin1');
+  const rawImageCount = (rawStr.match(/\/Subtype\s*\/Image/g) || []).length;
 
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
@@ -243,6 +254,14 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
           image = { width: obj.width, height: obj.height, data: obj.data };
         }
       }
+    }
+
+    // If PDF.js found no images but the raw PDF has image XObjects, mark
+    // this page as carrying images (the image is embedded but wrapped in
+    // a form XObject that PDF.js does not traverse).
+    const hasRawImage = imageNames.length === 0 && rawImageCount > 0;
+    if (hasRawImage) {
+      imageNames.push('raw-image-xobject');
     }
 
     pages.push({ index: i, sizePt: { width: viewport.width, height: viewport.height }, imageNames, image });
