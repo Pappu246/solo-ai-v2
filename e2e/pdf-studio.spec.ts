@@ -18,7 +18,7 @@
  */
 import { test, expect } from './support/fixtures';
 import type { Page, Locator, BrowserContext } from '@playwright/test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -298,21 +298,19 @@ async function printPdf(page: Page, opts: { format?: 'A4' | 'Letter' | 'A3' | 'L
   // Devanagari face directly. Using system fonts (rather than @font-face
   // data URLs) lets Chromium's print engine shape Devanagari conjuncts with
   // correct metrics, so extracted text has no spurious inter-word spaces.
+  //
+  // Chromium's print engine only embeds images as XObjects when the page is
+  // loaded via a real navigation (goto), not via setContent. setContent creates
+  // the DOM without going through the network stack the print engine hooks into,
+  // so images never get embedded — even after decoding. Writing the HTML to a
+  // temp file and navigating via file:// triggers the full load pipeline and
+  // the print engine embeds images as real XObjects.
+  const htmlPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.html`);
+  writeFileSync(htmlPath, docHtml, 'utf8');
   const printPage = await page.context().newPage();
-  await printPage.setContent(docHtml, { waitUntil: 'networkidle' });
+  await printPage.goto('file://' + htmlPath, { waitUntil: 'networkidle' });
   // Ensure fonts are fully loaded before printing.
   await printPage.evaluate(() => document.fonts.ready);
-  // Ensure all images (including data: URL images) are decoded before
-  // printing. `networkidle` does not wait for data URL image decoding, and
-  // Chromium's print engine drops images that haven't finished loading —
-  // causing image XObject assertions to fail intermittently.
-  await printPage.evaluate(() => Promise.all(
-    Array.from(document.images).map(img =>
-      img.complete
-        ? Promise.resolve()
-        : new Promise(resolve => { img.onload = resolve; img.onerror = resolve; }),
-    ),
-  ));
   const pdfPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.pdf`);
   await printPage.pdf({
     path: pdfPath,
