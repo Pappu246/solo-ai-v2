@@ -374,44 +374,81 @@ export function stripUnsafeHtmlElements(html: string): string {
 
   const XHTML_NS = 'http://www.w3.org/1999/xhtml';
 
-  // Walk the tree and sanitize. Returns true if the node should be kept.
-  const sanitizeNode = (node: { nodeName: string; tagName?: string; namespaceURI?: string; attrs?: { name: string; value: string }[]; childNodes: unknown[] }): boolean => {
-    if (node.nodeName === '#text') return true;
-    if (!node.tagName) return false; // comments, processing instructions, etc.
+  // Elements whose entire content (including text) must be removed — they
+  // carry executable or non-displayable payloads, not displayable text.
+  const DANGEROUS_TAGS = new Set([
+    'script', 'style', 'iframe', 'object', 'embed', 'applet', 'link',
+    'meta', 'base', 'form', 'input', 'button', 'textarea', 'select',
+    'option', 'audio', 'video', 'source', 'track', 'canvas', 'noscript',
+    'template',
+  ]);
 
-    // Remove elements in foreign namespaces (SVG, MathML, etc.) — these
-    // are parsing vectors that tag-based removal misses.
-    if (node.namespaceURI && node.namespaceURI !== XHTML_NS) {
-      return false;
+  // Extract the concatenation of all #text node values in a subtree.
+  const extractTextContent = (node: { childNodes?: unknown[] }): string => {
+    let text = '';
+    for (const child of node.childNodes ?? []) {
+      const c = child as { nodeName: string; value?: string; childNodes?: unknown[] };
+      if (c.nodeName === '#text') {
+        text += c.value ?? '';
+      } else if (c.childNodes) {
+        text += extractTextContent(c);
+      }
     }
-    // Remove elements not in the safe allow-list.
-    if (!SAFE_TAGS.has(node.tagName.toLowerCase())) {
-      return false;
+    return text;
+  };
+
+  // Walk the tree and sanitize. Returns the list of nodes to keep in place
+  // of the original childNodes array (mutating the tree in place for kept
+  // elements, returning replacement nodes for removed elements).
+  const sanitizeChildren = (children: unknown[]): unknown[] => {
+    const result: unknown[] = [];
+    for (const child of children) {
+      const node = child as { nodeName: string; tagName?: string; namespaceURI?: string; attrs?: { name: string; value: string }[]; childNodes?: unknown[] };
+      if (node.nodeName === '#text') {
+        result.push(child);
+        continue;
+      }
+      if (!node.tagName) continue; // comments, processing instructions, etc.
+
+      const tagName = node.tagName.toLowerCase();
+      const isForeign = node.namespaceURI && node.namespaceURI !== XHTML_NS;
+
+      // Foreign-namespace elements (SVG, MathML) are parsing vectors —
+      // remove entirely, including text content.
+      if (isForeign) {
+        continue;
+      }
+      // Dangerous elements (script, style, …) are removed entirely.
+      if (DANGEROUS_TAGS.has(tagName)) {
+        continue;
+      }
+      // Elements not in the safe allow-list are unwrapped: the tag is
+      // dropped but its text content is preserved. This prevents malformed
+      // tags (e.g. <scr<b>ipt>) from swallowing subsequent content.
+      if (!SAFE_TAGS.has(tagName)) {
+        const text = extractTextContent(node);
+        if (text) {
+          result.push({ nodeName: '#text', value: text });
+        }
+        continue;
+      }
+      // Safe element: strip unsafe attributes (on* and non-allow-list),
+      // keeping style (validated separately by sanitizeHtmlStyles).
+      if (node.attrs) {
+        node.attrs = node.attrs.filter(attr => {
+          const name = attr.name.toLowerCase();
+          return !name.startsWith('on') && (SAFE_ATTRS.has(name) || name === 'style');
+        });
+      }
+      // Recurse into children.
+      node.childNodes = sanitizeChildren(node.childNodes ?? []);
+      result.push(child);
     }
-    // Strip unsafe attributes: event handlers (on*) and anything not in
-    // the safe allow-list. Style attributes are kept — sanitizeHtmlStyles
-    // validates their values separately.
-    if (node.attrs) {
-      node.attrs = node.attrs.filter(attr => {
-        const name = attr.name.toLowerCase();
-        return !name.startsWith('on') && (SAFE_ATTRS.has(name) || name === 'style');
-      });
-    }
-    // Recurse into children, removing unsafe ones.
-    node.childNodes = node.childNodes.filter(child => {
-      const childNode = child as { nodeName: string };
-      if (childNode.nodeName === '#text') return true;
-      return sanitizeNode(child as never);
-    });
-    return true;
+    return result;
   };
 
   // Sanitize top-level children.
-  const sanitizedChildren = fragment.childNodes.filter(child => {
-    const childNode = child as { nodeName: string };
-    if (childNode.nodeName === '#text') return true;
-    return sanitizeNode(child as never);
-  });
+  const sanitizedChildren = sanitizeChildren(fragment.childNodes);
 
   // Rebuild the fragment with sanitized children and serialize.
   fragment.childNodes = sanitizedChildren;
