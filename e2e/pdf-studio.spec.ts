@@ -407,6 +407,18 @@ function tinyPng(): Buffer {
 }
 
 /**
+ * A visible 50×50 RGBA PNG (solid red). Unlike the 1×1 `tinyPng`, this is
+ * large enough for Chromium's print engine to embed as a real image XObject
+ * in the generated PDF — a 1×1 pixel image is invisible and gets dropped.
+ */
+function smallPng(): Buffer {
+  return Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAAV0lEQVR4nO3PQQ0AIBDAMDThXwCuQAbLpY/913X2vhNavwdAQOKB1AKpBVILpBZILZBaILVAaoHUAqkFUgukFkgtkFogtUBqgdQCqQVSC6QWSC2QWmMgD3/cLSiS6L/aAAAAAElFTkSuQmCC',
+    'base64',
+  );
+}
+
+/**
  * A deterministic byte payload of the given size for image-accounting tests.
  * FileReader does not validate image content (it only base64-encodes the
  * bytes), so the accounting logic — which keys off file.size — is exercised
@@ -695,17 +707,18 @@ test.describe('PDF Studio', () => {
     await openPdfStudio(page);
 
     const sections: string[] = [];
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= 30; i++) {
       sections.push(
         `## Section ${i}\n\n`
         + `Paragraph ${i}: this section documents the long-form layout pipeline for page ${i}, `
-        + `including margins, pagination and text flow across page boundaries.\n\n`
+        + `including margins, pagination and text flow across page boundaries. `
+        + `Each section carries enough content to ensure the document spans multiple A4 pages.\n\n`
         + '| Item | Value |\n| --- | --- |\n'
         + `| Row ${i}-A | ${i * 10} |\n| Row ${i}-B | ${i * 10 + 5} |\n`,
       );
     }
     await editor(page).fill(sections.join('\n'));
-    await waitForPreviewText(page, 'Section 20');
+    await waitForPreviewText(page, 'Section 30');
 
     const buffer = await printPdf(page);
     const analysis = await expectValidPdf(buffer, 5);
@@ -719,7 +732,7 @@ test.describe('PDF Studio', () => {
     // Section headings appear in order across the document.
     const full = pagesText.join('\n');
     const firstIdx = full.indexOf('Section 1');
-    const lastIdx = full.indexOf('Section 20');
+    const lastIdx = full.indexOf('Section 30');
     expect(firstIdx).toBeGreaterThanOrEqual(0);
     expect(lastIdx).toBeGreaterThan(firstIdx);
   });
@@ -889,7 +902,7 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    const imgDataUrl = `data:image/png;base64,${tinyPng().toString('base64')}`;
+    const imgDataUrl = `data:image/png;base64,${smallPng().toString('base64')}`;
     const longSections: string[] = [];
     for (let i = 1; i <= 40; i++) {
       longSections.push(
@@ -2021,7 +2034,7 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    const imgDataUrl = `data:image/png;base64,${tinyPng().toString('base64')}`;
+    const imgDataUrl = `data:image/png;base64,${smallPng().toString('base64')}`;
     await editor(page).fill(
       '## Sharp Output\n\nText content for sharpness verification.\n\n'
       + `![diagram](${imgDataUrl})\n`,
