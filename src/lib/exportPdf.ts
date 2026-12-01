@@ -5,6 +5,7 @@ import remarkMath from 'remark-math';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { parseFragment, serialize } from 'parse5';
+import type { DefaultTreeAdapterTypes as P5 } from 'parse5';
 import type { Message } from '../types';
 import { normalizeMathDelimiters } from './markdown';
 import { normalizeTaskLists } from './documentEdit';
@@ -400,10 +401,10 @@ export function stripUnsafeHtmlElements(html: string): string {
   // Walk the tree and sanitize. Returns the list of nodes to keep in place
   // of the original childNodes array (mutating the tree in place for kept
   // elements, returning replacement nodes for removed elements).
-  const sanitizeChildren = (children: unknown[]): unknown[] => {
-    const result: unknown[] = [];
+  const sanitizeChildren = (children: P5.ChildNode[]): P5.ChildNode[] => {
+    const result: P5.ChildNode[] = [];
     for (const child of children) {
-      const node = child as { nodeName: string; tagName?: string; namespaceURI?: string; attrs?: { name: string; value: string }[]; childNodes?: unknown[] };
+      const node = child as unknown as { nodeName: string; tagName?: string; namespaceURI?: string; attrs?: { name: string; value: string }[]; childNodes?: P5.ChildNode[] };
       if (node.nodeName === '#text') {
         result.push(child);
         continue;
@@ -428,7 +429,12 @@ export function stripUnsafeHtmlElements(html: string): string {
       if (!SAFE_TAGS.has(tagName)) {
         const text = extractTextContent(node);
         if (text) {
-          result.push({ nodeName: '#text', value: text });
+          const textNode: P5.TextNode = {
+            nodeName: '#text',
+            parentNode: null,
+            value: text,
+          };
+          result.push(textNode);
         }
         continue;
       }
