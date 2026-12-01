@@ -1,25 +1,63 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Printer, Sparkles, Trash2, FileDown, ImagePlus, Workflow } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Printer, Sparkles, Trash2, FileDown, ImagePlus, Workflow,
+  Bold, Italic, Underline, Strikethrough,
+  AlignLeft, AlignCenter, AlignRight, AlignJustify,
+  List, ListOrdered, ListChecks, Quote, Code2, Link2,
+  Undo2, Redo2, Plus, Minus,
+} from 'lucide-react';
 import { Button, Spinner, useToast } from '../ui';
 import { cn } from '../../lib/cn';
 import { useT, getLanguage } from '../../lib/i18n';
+import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
+import { stripClipboardFragmentMarkers } from '../../lib/exportPdf';
+import { htmlToMarkdown } from '../../lib/documentEdit';
+import {
+  MAX_IMAGE_DATA_URL_CHARS,
+  MAX_TOTAL_IMAGE_DATA_URL_CHARS,
+  estimateDataUrlChars,
+  reserveImage,
+  dataUrlChars,
+  dataUrlImageChars,
+} from '../../lib/imageLimits';
 import {
   buildDocumentHtml,
-  downloadPdf,
   printDocument,
   documentFilename,
+  deriveTitle,
+  loadKatexCssUrl,
+  withPreviewPageGuides,
+  pageDimsMm,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
   PDF_FONTS,
   PDF_PAGES,
 } from '../../lib/pdfDocument';
-
-const ACCENTS = ['#4f46e5', '#0ea5e9', '#059669', '#dc2626', '#7c3aed', '#b45309', '#111827'];
+import {
+  ACCENT_PRESETS,
+  FONT_FAMILIES,
+  FONT_SIZES,
+  applyBlockStyle,
+  applyHeading,
+  applyInlineStyle,
+  applyList,
+  applyBlockquote,
+  deleteSelection,
+  execIn,
+  insertHorizontalRule,
+  insertImageAfter,
+  insertTableAfter,
+  startImageResize,
+  eventImage,
+  eventTargetMath,
+  hasEditableSelection,
+} from '../../lib/documentEdit/editorCommands';
 
 const SAMPLE = `# Meeting notes
 
-A short **markdown** document to show how the PDF generator handles formatting.
+A short **markdown** document to show how the PDF generator handles formatting —
+including **math**, tables, code and diagrams.
 
 ## Agenda
 
@@ -36,6 +74,14 @@ A short **markdown** document to show how the PDF generator handles formatting.
 | Migration | Priya | Done |
 | Launch | Arjun | In progress |
 
+## Math
+
+The energy–mass relation is $E = mc^2$, and the area of a circle is
+
+$$A = \\pi r^2$$
+
+## Code
+
 \`\`\`ts
 const total = items.reduce((sum, i) => sum + i.cost, 0);
 \`\`\`
@@ -43,6 +89,18 @@ const total = items.reduce((sum, i) => sum + i.cost, 0);
 The total is ${'$'}{total}. See [the docs](https://example.com) for details.`;
 
 const MERMAID_SAMPLE = '```mermaid\ngraph LR\n  A[Idea] --> B[Write]\n  B --> C{Review?}\n  C -->|Yes| D[Publish]\n  C -->|No| B\n```';
+
+/**
+ * A single in-flight image reservation, owned by exactly one async image
+ * operation. It carries the document generation it was created in and the
+ * exact character amount currently committed for that image, so a stale
+ * operation's settle can never release a newer operation's budget and a
+ * cleared document can invalidate every pending operation at once.
+ */
+interface ImageReservation {
+  gen: number;
+  accounted: number;
+}
 
 /** Turn pasted text or markdown into a polished, print-ready PDF. */
 export function PdfTool() {
@@ -53,25 +111,259 @@ export function PdfTool() {
   const [subtitle, setSubtitle] = useState('');
   const [footer, setFooter] = useState('');
   const [page, setPage] = useState<PdfPage>('a4');
+  const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [margin, setMargin] = useState(16);
   const [font, setFont] = useState<PdfFont>('sans');
-  const [accent, setAccent] = useState(ACCENTS[0]);
+  const [accent, setAccent] = useState(ACCENT_PRESETS[0].value);
+  const [customAccent, setCustomAccent] = useState('');
+  const [zoom, setZoom] = useState(1);
   const [preview, setPreview] = useState('');
   const [loading, setLoading] = useState(false);
+  const [editable, setEditable] = useState(true);
+  // Undo/redo history of the document text.
+  const [undoStack, setUndoStack] = useState<string[]>([]);
+  const [redoStack, setRedoStack] = useState<string[]>([]);
+  // Currently selected image inside the preview (for resize/delete actions).
+  const [selectedImage, setSelectedImage] = useState<{ widthPx: number } | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  // Equation editor modal state: the LaTeX source being edited and the math
+  // element it belongs to.
+  const [mathEditor, setMathEditor] = useState<{ tex: string } | null>(null);
+  const mathTargetRef = useRef<HTMLElement | null>(null);
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const imageBytes = useRef(0);
+  // Prevent the preview-rebuild effect from clobbering the contenteditable
+  // selection when a change originated inside the preview itself.
+  const previewEditedRef = useRef(false);
+  // Debounce handle for preview serialization.
+  const serializeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Iframe window cache (valid while the srcdoc stays mounted).
+  const iframeWin = useRef<Window | null>(null);
 
-  const insertAtCursor = (snippet: string) => {
+  // Synchronous mirror of the document text and the current selection.
+  const textRef = useRef(text);
+  const cursorRef = useRef<{ start: number; end: number } | null>(null);
+  const genRef = useRef(0);
+  const reservationsRef = useRef<Set<ImageReservation>>(new Set());
+  const readersRef = useRef<Set<FileReader>>(new Set());
+
+  const inFlightTotal = useCallback(() => {
+    let sum = 0;
+    for (const r of reservationsRef.current) sum += r.accounted;
+    return sum;
+  }, []);
+
+  const syncImageBytes = useCallback(() => {
+    imageBytes.current = dataUrlImageChars(textRef.current).total + inFlightTotal();
+  }, [inFlightTotal]);
+
+  const createReservation = (chars: number): { reservation: ImageReservation; settle: () => void } => {
+    const reservation: ImageReservation = { gen: genRef.current, accounted: chars };
+    reservationsRef.current.add(reservation);
+    const settle = () => {
+      if (reservation.gen !== genRef.current) return;
+      if (!reservationsRef.current.has(reservation)) return;
+      reservationsRef.current.delete(reservation);
+      syncImageBytes();
+    };
+    return { reservation, settle };
+  };
+
+  const applyText = (next: string, fromPreview = false) => {
+    textRef.current = next;
+    setText(next);
+    setConfirmClear(false);
+    syncImageBytes();
+    if (fromPreview) {
+      // The change came from editing the preview: do not rebuild the preview
+      // from markdown (that would reset the cursor and lose the caret).
+      previewEditedRef.current = true;
+    }
+  };
+
+  const pushHistory = useCallback((prev: string, next: string) => {
+    if (prev === next) return;
+    setUndoStack(stack => [...stack.slice(-99), prev]);
+    setRedoStack([]);
+  }, []);
+
+  const commitText = useCallback((next: string, fromPreview = false) => {
+    const prev = textRef.current;
+    pushHistory(prev, next);
+    textRef.current = next;
+    setText(next);
+    syncImageBytes();
+    if (fromPreview) previewEditedRef.current = true;
+  }, [pushHistory, syncImageBytes]);
+
+  // Serialize the preview's edited DOM back to markdown. Debounced so
+  // continuous typing produces one commit, and the caret is never disturbed.
+  const serializePreview = useCallback(() => {
+    const win = iframeWin.current;
+    if (!win) return;
+    const body = win.document.querySelector('.doc .body') as HTMLElement | null;
+    if (!body) return;
+    const markdown = htmlToMarkdown(body.innerHTML);
+    if (markdown === textRef.current) return;
+    commitText(markdown, true);
+  }, [commitText]);
+
+  const scheduleSerialize = useCallback(() => {
+    if (serializeTimer.current) clearTimeout(serializeTimer.current);
+    serializeTimer.current = setTimeout(() => {
+      serializeTimer.current = null;
+      serializePreview();
+    }, 250);
+  }, [serializePreview]);
+
+  // Insert a snippet at the textarea cursor.
+  const insertAtCursor = (snippet: string): boolean => {
+    const base = textRef.current;
+    if (base.length + snippet.length > 4_000_000) {
+      toast({ title: tr('That content is too large for the document.'), tone: 'error' });
+      return false;
+    }
     const ta = textareaRef.current;
-    if (!ta) { setText(t => t + snippet); return; }
-    const start = ta.selectionStart;
-    const end = ta.selectionEnd;
-    setText(text.slice(0, start) + snippet + text.slice(end));
+    let start: number;
+    let end: number;
+    if (cursorRef.current) {
+      start = cursorRef.current.start;
+      end = cursorRef.current.end;
+    } else if (ta) {
+      start = ta.selectionStart;
+      end = ta.selectionEnd;
+    } else {
+      start = end = base.length;
+    }
+    const next = base.slice(0, start) + snippet + base.slice(end);
+    commitText(next);
+    const pos = start + snippet.length;
+    cursorRef.current = { start: pos, end: pos };
     requestAnimationFrame(() => {
+      if (!ta) return;
       ta.focus();
-      const pos = start + snippet.length;
       ta.selectionStart = ta.selectionEnd = pos;
+    });
+    return true;
+  };
+
+  // Paste handler: prefer the richest clipboard representation.
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+
+    const html = cd.getData('text/html');
+    if (html && html.trim()) {
+      e.preventDefault();
+      let body = html;
+      const bodyMatch = body.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      if (bodyMatch && bodyMatch[1].trim()) body = bodyMatch[1];
+      else if (bodyMatch) {
+        const headMatch = body.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+        if (headMatch?.[1]?.trim()) body = headMatch[1];
+      }
+      body = stripClipboardFragmentMarkers(body);
+      body = body
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/<meta[^>]*>/gi, '')
+        .replace(/<link[^>]*>/gi, '');
+      body = sanitizeHtmlStyles(body);
+      const imgs = dataUrlImageChars(body);
+      syncImageBytes();
+      if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imageBytes.current + imgs.total > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+        toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        return;
+      }
+      insertAtCursor(body);
+      return;
+    }
+
+    const imageItems = Array.from(cd.items || []).filter(
+      item => item.kind === 'file' && item.type.startsWith('image/'),
+    );
+    if (imageItems.length > 0) {
+      e.preventDefault();
+      const files = imageItems
+        .map(item => item.getAsFile())
+        .filter((f): f is File => f !== null);
+      const promises = files.map(file => addImageAsDataUrl(file, true));
+      Promise.all(promises).then(results => {
+        const valid = results.filter((r): r is { snippet: string; settle: () => void; isStale: () => boolean } => r !== null);
+        if (valid.length === 0) return;
+        const fresh = valid.filter(r => !r.isStale());
+        if (fresh.length === 0) return;
+        for (const r of fresh) r.settle();
+        const joined = fresh.map(r => r.snippet).join('\n\n');
+        insertAtCursor(joined);
+      });
+      return;
+    }
+
+    const plain = cd.getData('text/plain');
+    if (plain) {
+      e.preventDefault();
+      const imgs = dataUrlImageChars(plain);
+      syncImageBytes();
+      if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imageBytes.current + imgs.total > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+        toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        return;
+      }
+      insertAtCursor(plain);
+    }
+  };
+
+  const addImageAsDataUrl = (
+    file: File,
+    showToast: boolean,
+  ): Promise<{ snippet: string; settle: () => void; isStale: () => boolean } | null> => {
+    return new Promise(resolve => {
+      syncImageBytes();
+      const estimated = estimateDataUrlChars(file.size);
+      if (estimated > MAX_IMAGE_DATA_URL_CHARS) {
+        if (showToast) toast({ title: tr('That image is too large for the document.'), tone: 'error' });
+        resolve(null);
+        return;
+      }
+      const reserved = reserveImage(imageBytes.current, estimated);
+      if (reserved === null) {
+        if (showToast) toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+        resolve(null);
+        return;
+      }
+      imageBytes.current = reserved;
+      const { reservation, settle } = createReservation(estimated);
+      const reader = new FileReader();
+      readersRef.current.add(reader);
+      reader.onload = () => {
+        readersRef.current.delete(reader);
+        if (reservation.gen !== genRef.current) {
+          resolve(null);
+          return;
+        }
+        const dataUrl = String(reader.result);
+        reservation.accounted = dataUrlChars(dataUrl);
+        const alt = file.name.split('[').join('').split(']').join('').replace(/\.[^.]+$/, '') || 'image';
+        resolve({
+          snippet: `![${alt}](${dataUrl})`,
+          settle,
+          isStale: () => reservation.gen !== genRef.current,
+        });
+      };
+      reader.onerror = () => {
+        readersRef.current.delete(reader);
+        settle();
+        if (showToast) toast({ title: tr('Could not read that image.'), tone: 'error' });
+        resolve(null);
+      };
+      reader.onabort = () => {
+        readersRef.current.delete(reader);
+        settle();
+        resolve(null);
+      };
+      reader.readAsDataURL(file);
     });
   };
 
@@ -80,51 +372,201 @@ export function PdfTool() {
       toast({ title: tr('Please choose an image file.'), tone: 'error' });
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      insertAtCursor(`\n![${file.name.replace(/[[\]]/g, '')}](${dataUrl})\n`);
-    };
-    reader.onerror = () => toast({ title: tr('Could not read that image.'), tone: 'error' });
-    reader.readAsDataURL(file);
+    addImageAsDataUrl(file, true).then(result => {
+      if (!result) return;
+      if (result.isStale()) return;
+      result.settle();
+      // Insert into the editable preview when it is focused; otherwise append
+      // to the markdown source.
+      const m = result.snippet.match(/^!\[([^\]]*)\]\((.*)\)$/);
+      if (m && iframeWin.current && editable) {
+        insertImageIntoDocument(m[2], m[1]);
+      } else {
+        insertAtCursor(`\n${result.snippet}\n`);
+      }
+    });
   };
 
+  // Insert an image directly into the preview at the current block (WYSIWYG),
+  // falling back to the source textarea when the preview is not focused.
+  const insertImageIntoDocument = (dataUrl: string, alt: string) => {
+    const win = iframeWin.current;
+    if (win && hasEditableSelection(win)) {
+      insertImageAfter(win.document, win, dataUrl, alt);
+      serializePreview();
+    } else {
+      insertAtCursor(`\n![${alt}](${dataUrl})\n`);
+    }
+  };
+
+  const effectiveTitle = title.trim() || deriveTitle(text, 'Document');
+
   const template: PdfTemplate = useMemo(
-    () => ({ page, margin, font, accent, title, subtitle, footer }),
-    [page, margin, font, accent, title, subtitle, footer],
+    () => ({ page, margin, font, accent, orientation, title: effectiveTitle, subtitle, footer }),
+    [page, margin, font, accent, orientation, effectiveTitle, subtitle, footer],
   );
 
   const lang = getLanguage();
 
-  // Live preview of the exact document that will be printed.
+  // Live preview of the exact document that will be printed. The preview body
+  // is contenteditable so the user edits the rendered document directly; every
+  // change is serialized back to markdown (the print source of truth).
   useEffect(() => {
     let active = true;
+    if (previewEditedRef.current) {
+      // A change originated inside the preview — keep the DOM as edited.
+      previewEditedRef.current = false;
+      return;
+    }
     setLoading(true);
-    buildDocumentHtml(text, template, lang)
-      .then(html => { if (active) setPreview(html); })
+    loadKatexCssUrl()
+      .then(katexCssUrl => { if (!active) return; return buildDocumentHtml(text, template, lang, katexCssUrl); })
+      .then(html => {
+        if (!active || !html) return;
+        // Page-boundary ticks (left edge only — never cross content) plus the
+        // editable surface + editor styles. The print document (built by
+        // printDocument) never receives any of these.
+        const withGuides = withPreviewPageGuides(html, page, margin, orientation);
+        const editableHtml = withGuides
+          .replace('<body>', `<body>${EDITOR_STYLES}`)
+          .replace('<div class="doc"', '<div class="doc" data-pdf-doc');
+        setPreview(editableHtml);
+      })
       .catch(() => { if (active) setPreview(''); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [text, template, lang]);
+  }, [text, template, lang, page, margin, orientation]);
 
-  const runDownload = async () => {
-    if (!text.trim()) { toast({ title: tr('Add some text first.'), tone: 'error' }); return; }
-    setLoading(true);
-    try {
-      await downloadPdf(text, template, documentFilename(title || 'document', 'pdf'), lang);
-      toast({ title: tr('PDF downloaded'), tone: 'success' });
-    } catch {
-      toast({ title: tr('Could not build the PDF. Try Print instead.'), tone: 'error' });
-    } finally {
-      setLoading(false);
+  // Wire the contenteditable preview: selection tracking, input serialization,
+  // image resize/delete, and click-to-edit behavior. The iframe may finish
+  // loading its srcdoc before this effect runs, so the setup runs both on the
+  // `load` event and immediately when the document is already complete.
+  useEffect(() => {
+    const frame = previewFrame.current;
+    if (!frame || !preview) {
+      iframeWin.current = null;
+      return;
     }
-  };
+
+    let cleanupDoc: Document | null = null;
+    let handlers: Array<[string, EventListener]> = [];
+
+    const setup = () => {
+      const win = frame.contentWindow;
+      if (!win) return;
+      const doc = win.document;
+      if (doc.readyState !== 'complete' && doc.readyState !== 'interactive') return;
+      iframeWin.current = win;
+      const body = doc.querySelector('.doc .body') as HTMLElement | null;
+      if (body && editable) body.contentEditable = 'true';
+
+      const onInput = () => {
+        if (!editable) return;
+        // Mark the preview as edited immediately so any pending/ongoing preview
+        // rebuild is skipped — otherwise a rebuild could replace the DOM mid-
+        // edit and lose the just-typed text before the debounced serialize runs.
+        previewEditedRef.current = true;
+        scheduleSerialize();
+      };
+      const onSelectionChange = () => {
+        if (!editable) return;
+        const sel = win.getSelection();
+        const node = sel?.anchorNode;
+        const target = node?.nodeType === 1 ? (node as HTMLElement) : node?.parentElement;
+        const img = target?.closest('img');
+        if (img && doc.body.contains(img)) {
+          const rect = img.getBoundingClientRect();
+          setSelectedImage({ widthPx: Math.round(rect.width) });
+        } else {
+          setSelectedImage(null);
+        }
+      };
+      const onPointerDown = (e: PointerEvent) => {
+        if (!editable) return;
+        const img = eventImage(win, e);
+        if (!img) return;
+        e.preventDefault();
+        setSelectedImage({ widthPx: Math.round(img.getBoundingClientRect().width) });
+        const cleanup = startImageResize(win, img, e.clientX);
+        const onUp = () => {
+          cleanup();
+          scheduleSerialize();
+        };
+        win.addEventListener('pointerup', onUp, { once: true });
+      };
+      const onClick = (e: MouseEvent) => {
+        if (!editable) return;
+        // Clicking a rendered equation opens the equation editor modal.
+        const mathEl = eventTargetMath(e);
+        if (mathEl && doc.body.contains(mathEl)) {
+          e.preventDefault();
+          openMathEditor(mathEl);
+        }
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (!editable) return;
+        if ((e.key === 'Delete' || e.key === 'Backspace') && !hasEditableSelection(win)) return;
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          const sel = win.getSelection();
+          const node = sel?.anchorNode;
+          const target = node?.nodeType === 1 ? (node as HTMLElement) : node?.parentElement;
+          if (target?.closest('img')) {
+            e.preventDefault();
+            deleteSelection(doc, win);
+            scheduleSerialize();
+          }
+        }
+      };
+      doc.addEventListener('input', onInput);
+      doc.addEventListener('selectionchange', onSelectionChange);
+      doc.addEventListener('pointerdown', onPointerDown);
+      doc.addEventListener('click', onClick);
+      doc.addEventListener('keydown', onKeyDown);
+      handlers = [
+        ['input', onInput],
+        ['selectionchange', onSelectionChange],
+        ['pointerdown', onPointerDown],
+        ['click', onClick],
+        ['keydown', onKeyDown],
+      ];
+      cleanupDoc = doc;
+    };
+
+    const onLoad = () => setup();
+    frame.addEventListener('load', onLoad);
+    // The srcdoc may already be loaded when this effect runs.
+    if (frame.contentDocument?.readyState === 'complete') {
+      setup();
+    }
+    return () => {
+      frame.removeEventListener('load', onLoad);
+      if (cleanupDoc) {
+        for (const [type, handler] of handlers) {
+          cleanupDoc.removeEventListener(type, handler);
+        }
+      }
+      iframeWin.current = null;
+    };
+  }, [preview, editable, scheduleSerialize]);
+
+  // Focus the preview body when entering edit mode.
+  useEffect(() => {
+    if (!editable) return;
+    const frame = previewFrame.current;
+    const win = frame?.contentWindow;
+    const body = win?.document.querySelector('.doc .body') as HTMLElement | null;
+    if (body) body.focus();
+  }, [editable, preview]);
 
   const runPrint = async () => {
     if (!text.trim()) { toast({ title: tr('Add some text first.'), tone: 'error' }); return; }
+    // Flush any pending preview edits so the printed document matches what the
+    // user sees (including unsaved in-preview edits).
+    if (serializeTimer.current) { clearTimeout(serializeTimer.current); serializeTimer.current = null; }
+    serializePreview();
     setLoading(true);
     try {
-      await printDocument(text, template, lang);
+      await printDocument(textRef.current, template, lang);
     } catch {
       toast({ title: tr('Could not open the print dialog.'), tone: 'error' });
     } finally {
@@ -132,22 +574,311 @@ export function PdfTool() {
     }
   };
 
+  // Apply a text value WITHOUT recording history. Used by undo/redo, which
+  // manage their own stacks — calling commitText here would run pushHistory
+  // and clear the opposite stack.
+  const applyHistory = (next: string) => {
+    textRef.current = next;
+    setText(next);
+    syncImageBytes();
+    previewEditedRef.current = true;
+  };
+
+  const undo = () => {
+    setUndoStack(stack => {
+      if (stack.length === 0) return stack;
+      const prev = stack[stack.length - 1];
+      const current = textRef.current;
+      setRedoStack(r => [...r, current]);
+      applyHistory(prev);
+      return stack.slice(0, -1);
+    });
+  };
+
+  const redo = () => {
+    setRedoStack(stack => {
+      if (stack.length === 0) return stack;
+      const next = stack[stack.length - 1];
+      const current = textRef.current;
+      setUndoStack(u => [...u, current]);
+      applyHistory(next);
+      return stack.slice(0, -1);
+    });
+  };
+
   const clearAll = () => {
-    setText(''); setTitle(''); setSubtitle(''); setFooter('');
+    genRef.current += 1;
+    for (const reader of readersRef.current) {
+      try { reader.abort(); } catch { /* reader already closed */ }
+    }
+    readersRef.current.clear();
+    reservationsRef.current.clear();
+    pushHistory(textRef.current, '');
+    applyText('');
+    setTitle(''); setSubtitle(''); setFooter('');
+    cursorRef.current = null;
+    setSelectedImage(null);
+    setConfirmClear(false);
+  };
+
+  // Two-step inline confirmation for destructive Clear: the first click arms
+  // it, the second executes. Avoids window.confirm, which cannot be driven
+  // reliably from automated tests.
+  const requestClear = () => {
+    if (confirmClear || (!text && !title && !subtitle && !footer)) {
+      clearAll();
+      return;
+    }
+    setConfirmClear(true);
+  };
+
+  // ── Equation editor ───────────────────────────────────────────────────
+  // Clicking a rendered equation opens a modal where the user edits the
+  // underlying LaTeX source. On Apply the data-tex attribute is updated and
+  // the preview is rebuilt from the serialized markdown, so both the preview
+  // and the print source reflect the new equation.
+  const openMathEditor = (el: HTMLElement) => {
+    mathTargetRef.current = el;
+    setMathEditor({ tex: el.getAttribute('data-tex') || '' });
+  };
+
+  const closeMathEditor = () => {
+    mathTargetRef.current = null;
+    setMathEditor(null);
+  };
+
+  const applyMathEdit = () => {
+    const el = mathTargetRef.current;
+    const nextTex = mathEditor?.tex ?? '';
+    setMathEditor(null);
+    mathTargetRef.current = null;
+    if (!el) return;
+    el.setAttribute('data-tex', nextTex);
+    // Serialize the updated DOM back to markdown and rebuild the preview from
+    // it (fromPreview=false) so the equation re-renders correctly in both the
+    // preview and any subsequent print.
+    const win = iframeWin.current;
+    if (win) {
+      const body = win.document.querySelector('.doc .body') as HTMLElement | null;
+      if (body) {
+        const markdown = htmlToMarkdown(body.innerHTML);
+        if (markdown !== textRef.current) {
+          commitText(markdown);
+        }
+      }
+    }
+  };
+
+  // ── Toolbar command dispatch ───────────────────────────────────────────
+  // Every command operates on the live selection inside the editable preview
+  // (falling back to the source textarea for structural inserts).
+
+  const withPreview = (fn: (win: Window, doc: Document) => void) => {
+    const win = iframeWin.current;
+    if (!win || !editable || !hasEditableSelection(win)) {
+      toast({ title: tr('Select text in the preview first.'), tone: 'error' });
+      return false;
+    }
+    fn(win, win.document);
+    scheduleSerialize();
+    return true;
+  };
+
+  const runInline = (command: string, value?: string) => {
+    withPreview((win) => { execIn(win, command, value); });
+  };
+
+  const runStyle = (style: Partial<CSSStyleDeclaration>) => {
+    withPreview((win, doc) => { applyInlineStyle(win, doc, style); });
+  };
+
+  const runHeading = (level: number) => {
+    withPreview((win, doc) => { applyHeading(doc, win, level); });
+  };
+
+  const runAlign = (align: 'left' | 'center' | 'right' | 'justify') => {
+    withPreview((win, doc) => {
+      applyBlockStyle(doc, win, { 'text-align': align });
+    });
+  };
+
+  const runLineSpacing = (lineHeight: string) => {
+    withPreview((win, doc) => {
+      applyBlockStyle(doc, win, { 'line-height': lineHeight });
+    });
+  };
+
+  const runParagraphSpacing = (spacing: string) => {
+    withPreview((win, doc) => {
+      applyBlockStyle(doc, win, { 'margin-bottom': spacing });
+    });
+  };
+
+  const runIndent = (indent: string) => {
+    withPreview((win, doc) => {
+      applyBlockStyle(doc, win, { 'text-indent': indent });
+    });
+  };
+
+  const runLink = () => {
+    const url = window.prompt(tr('Link URL (https://…)'), 'https://');
+    if (!url) return;
+    if (!/^https?:\/\//i.test(url)) {
+      toast({ title: tr('Only http(s) links are allowed.'), tone: 'error' });
+      return;
+    }
+    withPreview((win) => { execIn(win, 'createLink', url); });
+  };
+
+  const runInsert = (fn: (doc: Document, win: Window) => void) => {
+    const win = iframeWin.current;
+    if (win && editable) {
+      fn(win.document, win);
+      scheduleSerialize();
+    } else {
+      insertAtCursor('\n');
+    }
+  };
+
+  const applyAccent = (value: string) => {
+    setAccent(value);
+    setCustomAccent('');
   };
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
+      {/* Top toolbar: document identity + history + print */}
       <div className="px-5 pt-4 pb-3 border-b border-border">
         <div className="flex items-center gap-2">
           <FileDown className="w-4 h-4 text-accent" />
           <h1 className="text-base font-semibold">{tr('PDF & Documents')}</h1>
+          <span className="text-[11px] text-fg-subtle ml-auto">{tr('Edit in the preview · Print to export PDF')}</span>
         </div>
         <p className="text-xs text-fg-subtle mt-1">{tr('Any text, images and diagrams — turn them into a polished PDF.')}</p>
       </div>
 
+      {/* Formatting toolbar */}
+      <div className="px-4 py-2 border-b border-border bg-surface/60 flex flex-wrap items-center gap-1">
+        <ToolbarGroup label={tr('Text')}>
+          <select
+            aria-label={tr('Font family')}
+            value=""
+            onChange={e => {
+              const v = e.target.value;
+              if (v) runStyle({ 'font-family': v });
+              e.target.value = '';
+            }}
+            className="h-7 rounded-md border border-border bg-canvas px-1.5 text-xs max-w-[110px]"
+          >
+            <option value="">{tr('Font')}</option>
+            {FONT_FAMILIES.map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
+          </select>
+          <select
+            aria-label={tr('Font size')}
+            value=""
+            onChange={e => {
+              const v = e.target.value;
+              if (v) runStyle({ 'font-size': v });
+              e.target.value = '';
+            }}
+            className="h-7 rounded-md border border-border bg-canvas px-1.5 text-xs max-w-[70px]"
+          >
+            <option value="">{tr('Size')}</option>
+            {FONT_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <TBtn label={tr('Bold')} shortcut="Ctrl+B" onClick={() => runInline('bold')}><Bold className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Italic')} shortcut="Ctrl+I" onClick={() => runInline('italic')}><Italic className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Underline')} shortcut="Ctrl+U" onClick={() => runInline('underline')}><Underline className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Strikethrough')} onClick={() => runInline('strikeThrough')}><Strikethrough className="w-3.5 h-3.5" /></TBtn>
+          <ColorSwatch label={tr('Text color')} onChange={c => runStyle({ 'color': c })} />
+          <ColorSwatch label={tr('Highlight color')} onChange={c => runStyle({ 'background-color': c })} highlight />
+          <TBtn label={tr('Superscript')} onClick={() => runInline('superscript')}><span className="text-[10px] leading-none">x²</span></TBtn>
+          <TBtn label={tr('Subscript')} onClick={() => runInline('subscript')}><span className="text-[10px] leading-none">x₂</span></TBtn>
+        </ToolbarGroup>
+
+        <ToolbarDivider />
+
+        <ToolbarGroup label={tr('Paragraph')}>
+          <TBtn label={tr('Align left')} onClick={() => runAlign('left')}><AlignLeft className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Align center')} onClick={() => runAlign('center')}><AlignCenter className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Align right')} onClick={() => runAlign('right')}><AlignRight className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Justify')} onClick={() => runAlign('justify')}><AlignJustify className="w-3.5 h-3.5" /></TBtn>
+          <select
+            aria-label={tr('Line spacing')}
+            value=""
+            onChange={e => {
+              const v = e.target.value;
+              if (v) runLineSpacing(v);
+              e.target.value = '';
+            }}
+            className="h-7 rounded-md border border-border bg-canvas px-1.5 text-xs"
+          >
+            <option value="">{tr('Line spacing')}</option>
+            <option value="1.2">1.2</option>
+            <option value="1.5">1.5</option>
+            <option value="1.65">1.65</option>
+            <option value="2">2</option>
+          </select>
+          <select
+            aria-label={tr('Paragraph spacing')}
+            value=""
+            onChange={e => {
+              const v = e.target.value;
+              if (v) runParagraphSpacing(v);
+              e.target.value = '';
+            }}
+            className="h-7 rounded-md border border-border bg-canvas px-1.5 text-xs"
+          >
+            <option value="">{tr('Spacing')}</option>
+            <option value="0pt">0</option>
+            <option value="4pt">4pt</option>
+            <option value="7pt">7pt</option>
+            <option value="12pt">12pt</option>
+          </select>
+          <TBtn label={tr('Indent')} onClick={() => runIndent('24pt')}><Plus className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Outdent')} onClick={() => runIndent('0pt')}><Minus className="w-3.5 h-3.5" /></TBtn>
+        </ToolbarGroup>
+
+        <ToolbarDivider />
+
+        <ToolbarGroup label={tr('Structure')}>
+          {[1, 2, 3, 4, 5, 6].map(level => (
+            <TBtn key={level} label={`H${level}`} onClick={() => runHeading(level)}>
+              <span className="text-[10px] font-bold leading-none">H{level}</span>
+            </TBtn>
+          ))}
+          <TBtn label={tr('Bulleted list')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ul'))}><List className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Numbered list')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ol'))}><ListOrdered className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Checklist')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ul'))}><ListChecks className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Quote')} onClick={() => withPreview((win, doc) => applyBlockquote(doc, win, true))}><Quote className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Code block')} onClick={() => runInsert((doc, win) => {
+            const pre = doc.createElement('pre');
+            const code = doc.createElement('code');
+            code.textContent = 'code';
+            pre.appendChild(code);
+            const blocks = selectedBlocksOf(win);
+            (blocks[blocks.length - 1] || doc.body).after(pre);
+          })}><Code2 className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Hyperlink')} onClick={runLink}><Link2 className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Divider')} onClick={() => runInsert((doc, win) => insertHorizontalRule(doc, win))}>
+            <span className="block w-4 h-px bg-fg-subtle" />
+          </TBtn>
+        </ToolbarGroup>
+
+        <div className="ml-auto flex items-center gap-2">
+          <TBtn label={tr('Undo')} onClick={undo} disabled={undoStack.length === 0}><Undo2 className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Redo')} onClick={redo} disabled={redoStack.length === 0}><Redo2 className="w-3.5 h-3.5" /></TBtn>
+          <Button variant="secondary" size="sm" onClick={() => setEditable(v => !v)}>
+            {editable ? tr('Editing') : tr('Read mode')}
+          </Button>
+          <Button variant="primary" size="sm" onClick={runPrint} disabled={loading || !text.trim()} leftIcon={<Printer className="w-3.5 h-3.5" />}>
+            {tr('Print')}
+          </Button>
+        </div>
+      </div>
+
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-4 p-4 overflow-hidden">
-        {/* Editor */}
+        {/* Editor: document settings + source */}
         <div className="flex flex-col min-h-0 border border-border rounded-lg bg-surface overflow-hidden">
           <div className="p-3 space-y-3 border-b border-border">
             <label className="block">
@@ -188,8 +919,18 @@ export function PdfTool() {
                 </select>
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
+                <span className="text-fg-subtle">{tr('Orientation')}</span>
+                <select value={orientation} onChange={e => setOrientation(e.target.value as 'portrait' | 'landscape')}
+                  aria-label="Orientation"
+                  className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
+                  <option value="portrait">{tr('Portrait')}</option>
+                  <option value="landscape">{tr('Landscape')}</option>
+                </select>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Margin')}</span>
                 <select value={margin} onChange={e => setMargin(Number(e.target.value))}
+                  aria-label="Margin"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {[8, 12, 16, 20, 24].map(m => <option key={m} value={m}>{m} mm</option>)}
                 </select>
@@ -203,45 +944,68 @@ export function PdfTool() {
               </label>
               <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle ml-auto">{tr('Accent')}</span>
               <div className="flex items-center gap-1">
-                {ACCENTS.map(c => (
+                {ACCENT_PRESETS.map(c => (
                   <button
-                    key={c}
+                    key={c.value}
                     type="button"
-                    aria-label={c}
-                    onClick={() => setAccent(c)}
-                    className={cn('h-5 w-5 rounded-full ring-offset-2 ring-offset-surface transition', accent === c ? 'ring-2 ring-fg' : '')}
-                    style={{ background: c }}
+                    aria-label={c.name}
+                    title={c.name}
+                    onClick={() => applyAccent(c.value)}
+                    className={cn('h-5 w-5 rounded-full ring-offset-2 ring-offset-surface transition', accent === c.value ? 'ring-2 ring-fg' : '')}
+                    style={{ background: c.value }}
                   />
                 ))}
+                <label className="relative h-5 w-5 cursor-pointer overflow-hidden rounded-full ring-1 ring-border" title={tr('Custom color')}>
+                  <input
+                    type="color"
+                    value={customAccent || accent}
+                    onChange={e => { setCustomAccent(e.target.value); setAccent(e.target.value); }}
+                    className="absolute inset-0 cursor-pointer opacity-0"
+                    aria-label={tr('Custom accent color')}
+                  />
+                </label>
               </div>
             </div>
           </div>
           <textarea
             ref={textareaRef}
             value={text}
-            onChange={e => setText(e.target.value)}
+            onChange={e => {
+              const v = e.target.value;
+              const imgs = dataUrlImageChars(v);
+              if (imgs.max > MAX_IMAGE_DATA_URL_CHARS || imgs.total + inFlightTotal() > MAX_TOTAL_IMAGE_DATA_URL_CHARS) {
+                toast({ title: tr('The document image limit has been reached.'), tone: 'error' });
+                return;
+              }
+              pushHistory(textRef.current, v);
+              textRef.current = v;
+              setText(v);
+              cursorRef.current = { start: e.target.selectionStart ?? v.length, end: e.target.selectionEnd ?? v.length };
+              syncImageBytes();
+            }}
+            onSelect={e => {
+              cursorRef.current = { start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd };
+            }}
+            onPaste={handlePaste}
             spellCheck={false}
-            placeholder={'# Your document\n\nWrite or paste text, markdown, an image, or a ```mermaid diagram…'}
+            placeholder={'# Your document\n\nWrite or paste anything — text, markdown, HTML (from ChatGPT/web), math like $E=mc^2$, images or a ```mermaid diagram…'}
             className="flex-1 min-h-0 w-full resize-none border-0 bg-transparent p-3.5 text-sm leading-relaxed focus:outline-none placeholder:text-fg-subtle"
           />
-          <div className="flex items-center gap-2 border-t border-border p-2">
-            <Button variant="primary" size="sm" onClick={runDownload} disabled={loading || !text.trim()} leftIcon={<Download className="w-3.5 h-3.5" />}>
-              {tr('Download PDF')}
-            </Button>
-            <Button variant="secondary" size="sm" onClick={runPrint} disabled={loading || !text.trim()} leftIcon={<Printer className="w-3.5 h-3.5" />}>
-              {tr('Print')}
-            </Button>
+          <div className="flex items-center gap-2 border-t border-border p-2 flex-wrap">
             <Button variant="ghost" size="sm" onClick={() => imageInputRef.current?.click()} leftIcon={<ImagePlus className="w-3.5 h-3.5" />}>
               {tr('Add image')}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => insertAtCursor(`\n${MERMAID_SAMPLE}\n`)} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
               {tr('Add diagram')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
+            <Button variant="ghost" size="sm" onClick={() => runInsert((doc, win) => insertTableAfter(doc, win))} leftIcon={<Plus className="w-3.5 h-3.5" />}>
+              {tr('Insert table')}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => applyText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
               {tr('Insert sample')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={clearAll} disabled={!text && !title} leftIcon={<Trash2 className="w-3.5 h-3.5" />}>
-              {tr('Clear')}
+            <Button variant="ghost" size="sm" onClick={requestClear} disabled={!text && !title} leftIcon={<Trash2 className="w-3.5 h-3.5" />}>
+              {confirmClear ? tr('Confirm clear') : tr('Clear')}
             </Button>
             {loading && <Spinner className="ml-auto w-4 h-4" />}
           </div>
@@ -259,24 +1023,224 @@ export function PdfTool() {
           />
         </div>
 
-        {/* Live preview */}
+        {/* Live editable preview */}
         <div className="flex flex-col min-h-0 border border-border rounded-lg bg-surface overflow-hidden">
           <div className="flex items-center gap-2 px-3 py-2 border-b border-border">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Preview')}</span>
-            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(title || 'document', 'pdf')}</span>
+            <span className="text-[11px] text-fg-subtle ml-auto">{documentFilename(effectiveTitle, 'pdf')}</span>
+            <div className="flex items-center gap-1">
+              <TBtn label={tr('Zoom out')} onClick={() => setZoom(z => Math.max(0.5, +(z - 0.1).toFixed(2)))}><Minus className="w-3.5 h-3.5" /></TBtn>
+              <span className="text-[11px] tabular-nums w-9 text-center">{Math.round(zoom * 100)}%</span>
+              <TBtn label={tr('Zoom in')} onClick={() => setZoom(z => Math.min(2, +(z + 0.1).toFixed(2)))}><Plus className="w-3.5 h-3.5" /></TBtn>
+            </div>
           </div>
           <div className="flex-1 min-h-0 overflow-auto bg-fg-subtle/10 p-4">
-            <div className="mx-auto w-full max-w-[210mm] rounded-md bg-white shadow-lg">
+            <div
+              className="mx-auto rounded-md bg-white shadow-lg origin-top"
+              style={{
+                width: `${pageDimsMm(page, orientation).width}mm`,
+                padding: `${margin}mm`,
+                transform: `scale(${zoom})`,
+              }}
+            >
               <iframe
                 ref={previewFrame}
                 title="Document preview"
                 srcDoc={preview}
-                className="block w-full h-[70vh] border-0 bg-white"
+                className="block w-full border-0 bg-white"
+                style={{ height: `${Math.round(70 * zoom)}vh` }}
               />
             </div>
           </div>
+          {/* Selected-image actions */}
+          {selectedImage && (
+            <div className="flex items-center gap-2 border-t border-border px-3 py-2 bg-surface-2 text-xs">
+              <span className="text-fg-subtle">{tr('Image selected')}</span>
+              <input
+                type="range"
+                min={40}
+                max={1200}
+                value={selectedImage.widthPx}
+                onChange={e => {
+                  const win = iframeWin.current;
+                  const doc = win?.document;
+                  const img = doc?.querySelector('img:focus, img[data-pdf-selected]') as HTMLImageElement | null
+                    || (() => {
+                      const sel = win?.getSelection();
+                      const node = sel?.anchorNode;
+                      const t = node?.nodeType === 1 ? (node as HTMLElement) : node?.parentElement;
+                      return (t?.closest('img') as HTMLImageElement) || null;
+                    })();
+                  if (img && win) {
+                    img.style.width = `${e.target.value}px`;
+                    img.style.height = 'auto';
+                  }
+                  setSelectedImage({ widthPx: Number(e.target.value) });
+                }}
+                className="flex-1"
+                aria-label={tr('Image width')}
+              />
+              <span className="tabular-nums w-12 text-right">{selectedImage.widthPx}px</span>
+              <TBtn label={tr('Delete image')} onClick={() => {
+                const win = iframeWin.current;
+                if (win) {
+                  deleteSelection(win.document, win);
+                  scheduleSerialize();
+                }
+                setSelectedImage(null);
+              }}><Trash2 className="w-3.5 h-3.5" /></TBtn>
+            </div>
+          )}
         </div>
       </div>
+
+      {/* Equation editor modal — edit the LaTeX source of a rendered equation */}
+      {mathEditor && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={tr('Edit equation')}
+        >
+          <div className="w-full max-w-md rounded-lg border border-border bg-card p-5 shadow-xl">
+            <h3 className="text-sm font-semibold mb-1">{tr('Edit equation (LaTeX)')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">
+              {tr('Edit the LaTeX source. The equation re-renders in the preview and the printed PDF.')}
+            </p>
+            <textarea
+              autoFocus
+              spellCheck={false}
+              value={mathEditor.tex}
+              onChange={e => setMathEditor({ tex: e.target.value })}
+              onKeyDown={e => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  applyMathEdit();
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  closeMathEditor();
+                }
+              }}
+              rows={5}
+              className="w-full resize-none rounded-md border border-border bg-canvas px-3 py-2 font-mono text-sm focus:outline-none focus:ring-1 focus:ring-accent"
+              placeholder="E = mc^2"
+              aria-label={tr('LaTeX source')}
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={closeMathEditor}>
+                {tr('Cancel')}
+              </Button>
+              <Button variant="primary" size="sm" onClick={applyMathEdit}>
+                {tr('Apply')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
+}
+
+// ── Toolbar primitives ────────────────────────────────────────────────────
+
+function TBtn({
+  label, children, onClick, disabled, shortcut,
+}: {
+  label: string;
+  children: React.ReactNode;
+  onClick?: () => void;
+  disabled?: boolean;
+  shortcut?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={shortcut ? `${label} (${shortcut})` : label}
+      aria-label={label}
+      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-subtle hover:bg-canvas hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent transition"
+    >
+      {children}
+    </button>
+  );
+}
+
+function ToolbarGroup({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-0.5" role="group" aria-label={label}>
+      {children}
+    </div>
+  );
+}
+
+function ToolbarDivider() {
+  return <span className="mx-1 h-5 w-px bg-border" aria-hidden="true" />;
+}
+
+function ColorSwatch({
+  label, onChange, highlight,
+}: {
+  label: string;
+  onChange: (color: string) => void;
+  highlight?: boolean;
+}) {
+  return (
+    <label className="relative inline-flex h-7 w-7 items-center justify-center cursor-pointer rounded-md hover:bg-canvas" title={label} aria-label={label}>
+      <span
+        className="block h-4 w-4 rounded-full border border-border"
+        style={{
+          background: highlight
+            ? 'repeating-conic-gradient(#e5e7eb 0% 25%, #ffffff 0% 50%) 50% / 8px 8px'
+            : '#f59e0b',
+        }}
+      />
+      <input
+        type="color"
+        className="absolute inset-0 cursor-pointer opacity-0"
+        aria-label={label}
+        onChange={e => onChange(e.target.value)}
+      />
+    </label>
+  );
+}
+
+/** Styles injected into the preview document to make it an editable surface. */
+const EDITOR_STYLES = `<style>
+.doc .body { outline: none; }
+.doc .body:focus-within { outline: 2px solid rgba(79, 70, 229, 0.35); outline-offset: 2px; }
+.doc .body[contenteditable="true"] { cursor: text; }
+.doc .body[contenteditable="true"] > * { outline: none; }
+.doc .body[contenteditable="true"] img { cursor: move; user-select: none; -webkit-user-drag: none; }
+.doc .body[contenteditable="true"] img:focus, .doc .body[contenteditable="true"] img.pdf-selected {
+  outline: 2px dashed rgba(79, 70, 229, 0.6); outline-offset: 2px;
+}
+.doc .body[contenteditable="true"] table { cursor: text; }
+.doc .body[contenteditable="true"] th, .doc .body[contenteditable="true"] td { cursor: text; }
+/* Keep print output free of editor chrome. */
+@media print {
+  .pdf-page-guides { display: none !important; }
+}
+</style>`;
+
+/** Selected blocks helper used by insert commands. */
+function selectedBlocksOf(win: Window): HTMLElement[] {
+  const sel = win.getSelection();
+  if (!sel || sel.rangeCount === 0) return [];
+  const blocks: HTMLElement[] = [];
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const range = sel.getRangeAt(i);
+    let cur: Node | null = range.startContainer;
+    while (cur && cur.nodeType === 1) {
+      const el = cur as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'td', 'th'].includes(tag)) {
+        blocks.push(el);
+        break;
+      }
+      cur = cur.parentNode;
+    }
+  }
+  return [...new Set(blocks)];
 }

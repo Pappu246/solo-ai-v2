@@ -28,7 +28,15 @@ export default defineConfig({
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     launchOptions: executablePath
-      ? { executablePath, args: (process.env.PLAYWRIGHT_CHROMIUM_ARGS || '--no-sandbox --disable-gpu --disable-dev-shm-usage').split(' ').filter(Boolean) }
+      ? {
+          executablePath,
+          args: (process.env.PLAYWRIGHT_CHROMIUM_ARGS || '--no-sandbox --disable-gpu --disable-dev-shm-usage').split(' ').filter(Boolean),
+          // NSS shared libraries for bundled Chromium builds (e.g. sparticuz) that
+          // are not installed system-wide.
+          env: process.env.E2E_LD_LIBRARY_PATH
+            ? { ...process.env, LD_LIBRARY_PATH: process.env.E2E_LD_LIBRARY_PATH }
+            : undefined,
+        }
       : {},
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],

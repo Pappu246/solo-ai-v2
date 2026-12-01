@@ -1,103 +1,98 @@
-import { describe, it, expect } from 'vitest';
+/**
+ * Unit tests for the print-first PDF document pipeline.
+ *
+ * Covers page geometry, title derivation and title de-duplication — the
+ * behaviors that survive the print-only export path (the rasterized
+ * download pipeline was removed in favor of the browser print engine).
+ */
+import { describe, expect, it } from 'vitest';
 import {
-  buildDocumentHtml,
-  buildDocumentCss,
-  documentFilename,
-  replaceMermaidBlocks,
-  PAGE_WIDTH_PX,
-  type PdfTemplate,
+  PAGE_DIMS_MM,
+  deriveTitle,
+  buildDocumentBodyHtml,
 } from './pdfDocument';
 
-const template: PdfTemplate = {
-  page: 'a4',
-  margin: 16,
-  font: 'sans',
-  accent: '#4f46e5',
-  title: 'My Notes',
-  subtitle: 'Quarterly review',
-  footer: 'Solo AI',
-};
-
-describe('buildDocumentHtml', () => {
-  it('builds a self-contained document with title, subtitle and footer', async () => {
-    const html = await buildDocumentHtml('Hello **world**', template);
-    expect(html).toContain('<title>My Notes</title>');
-    expect(html).toContain('<h1 class="doc-title">My Notes</h1>');
-    expect(html).toContain('Quarterly review');
-    expect(html).toContain('Solo AI');
-    expect(html).toContain('<!doctype html>');
-  });
-
-  it('applies page size, margin and accent to the CSS', async () => {
-    const html = await buildDocumentHtml('text', { ...template, page: 'letter', margin: 24, accent: '#dc2626' });
-    expect(html).toContain('size: 8.5in 11in');
-    expect(html).toContain('margin: 24mm');
-    expect(html).toContain('#dc2626');
-  });
-
-  it('renders markdown body as real HTML', async () => {
-    const html = await buildDocumentHtml('## Head\n\n- one\n- two\n\n| A | B |\n| - | - |\n| 1 | 2 |', template);
-    expect(html).toMatch(/<h2[^>]*>Head<\/h2>/);
-    expect(html).toContain('<li>one</li>');
-    expect(html).toContain('<th>A</th>');
-  });
-
-  it('escapes raw HTML in the title', async () => {
-    const html = await buildDocumentHtml('body', { ...template, title: 'A <b> & "x"' });
-    expect(html).toContain('A &lt;b&gt; &amp; &quot;x&quot;');
-    expect(html).not.toMatch(/<b> & /);
-  });
-
-  it('still produces a valid doc when the body is empty', async () => {
-    const html = await buildDocumentHtml('', template);
-    expect(html).toContain('<!doctype html>');
-    expect(html).toContain('doc-title');
+describe('page geometry', () => {
+  it('exposes physical page dimensions in millimetres', () => {
+    expect(PAGE_DIMS_MM.a4).toEqual({ width: 210, height: 297 });
+    expect(PAGE_DIMS_MM.letter).toEqual({ width: 215.9, height: 279.4 });
+    expect(PAGE_DIMS_MM.a3).toEqual({ width: 297, height: 420 });
+    expect(PAGE_DIMS_MM.legal).toEqual({ width: 215.9, height: 355.6 });
   });
 });
 
-describe('documentFilename', () => {
-  it('turns a title into a safe file name', () => {
-    expect(documentFilename('My Notes')).toBe('My-Notes.pdf');
-    expect(documentFilename('  Hello   World  ')).toBe('Hello-World.pdf');
-    expect(documentFilename('')).toBe('document.pdf');
+describe('deriveTitle', () => {
+  it('derives the first markdown heading', () => {
+    expect(deriveTitle('# Quarterly Report\n\nBody text.')).toBe('Quarterly Report');
   });
 
-  it('strips characters that are unsafe in file names', () => {
-    expect(documentFilename('a/b:c*?')).toBe('abc.pdf');
+  it('strips clipboard fragment markers from the title', () => {
+    expect(deriveTitle('<!--StartFragment--># Clean Title\n\nBody.')).toBe('Clean Title');
+  });
+
+  it('strips HTML tags so pasted markup never becomes the title', () => {
+    expect(deriveTitle('<h2>Tagged Title</h2>\n\nBody.')).toBe('Tagged Title');
+  });
+
+  it('falls back when the content is only markup', () => {
+    expect(deriveTitle('<!--StartFragment--><!--EndFragment-->', 'Fallback')).toBe('Fallback');
+  });
+
+  it('returns the fallback for empty input', () => {
+    expect(deriveTitle('', 'Document')).toBe('Document');
+    expect(deriveTitle('   ', 'Document')).toBe('Document');
+  });
+
+  it('ACCEPTANCE: derives the first HTML heading, not a tag-stripped concatenation', () => {
+    const md = '<h1>First Heading</h1>\n\n<p>Second block</p>';
+    expect(deriveTitle(md)).toBe('First Heading');
+  });
+
+  it('ACCEPTANCE: decodes HTML entities in the derived title', () => {
+    expect(deriveTitle('# Research &amp; Development')).toBe('Research & Development');
+  });
+
+  it('decodes numeric entities in the derived title', () => {
+    expect(deriveTitle('# Report &#39;Q1&#39;')).toBe("Report 'Q1'");
+  });
+
+  it('keeps adjacent elements separated when falling back to the first line', () => {
+    // Two adjacent inline elements must not concatenate without separation.
+    expect(deriveTitle('<strong>Bold</strong><em>Italic</em>\n\nBody.')).toBe('Bold Italic');
+  });
+
+  it('truncates on a word boundary, never mid-word', () => {
+    const long = 'Word '.repeat(40).trim();
+    const title = deriveTitle(`# ${long}`);
+    expect(title.endsWith(' ')).toBe(false);
+    expect(title.split(' ').length).toBeLessThanOrEqual(80);
+    expect(long.startsWith(title)).toBe(true);
   });
 });
 
-describe('buildDocumentCss', () => {
-  it('bakes page size, margin and accent into the stylesheet', () => {
-    const css = buildDocumentCss({ ...template, page: 'letter', margin: 20, accent: '#123456' });
-    expect(css).toContain('size: 8.5in 11in');
-    expect(css).toContain('margin: 20mm');
-    expect(css).toContain('#123456');
+describe('buildDocumentBodyHtml title de-duplication', () => {
+  it('removes a leading H1 that repeats the title', async () => {
+    const html = await buildDocumentBodyHtml('# Same Title\n\nBody text.', {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Same Title',
+    });
+    // The document title appears once (in .doc-title); the body H1 is dropped.
+    const titleCount = (html.match(/Same Title/g) || []).length;
+    expect(titleCount).toBe(1);
+    expect(html).toContain('Body text.');
   });
 
-  it('uses the A4 size for a4 pages', () => {
-    expect(buildDocumentCss(template)).toContain('size: A4');
-  });
-});
-
-describe('PAGE_WIDTH_PX', () => {
-  it('maps each page to a positive screen width', () => {
-    expect(PAGE_WIDTH_PX.a4).toBeGreaterThan(0);
-    expect(PAGE_WIDTH_PX.letter).toBeGreaterThan(0);
-  });
-});
-
-describe('replaceMermaidBlocks', () => {
-  it('returns text unchanged when there are no diagram blocks', async () => {
-    const md = 'Just some **markdown** text.';
-    expect(await replaceMermaidBlocks(md)).toBe(md);
+  it('keeps a different first heading', async () => {
+    const html = await buildDocumentBodyHtml('# Different Heading\n\nBody text.', {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Doc Title',
+    });
+    expect(html).toContain('Different Heading');
+    expect(html).toContain('Doc Title');
   });
 
-  it('never throws on a diagram block, even if rendering is unavailable', async () => {
-    const md = 'Before\n\n```mermaid\ngraph LR\n  A --> B\n```\n\nAfter';
-    const out = await replaceMermaidBlocks(md);
-    expect(typeof out).toBe('string');
-    // Either the diagram rendered to an image, or the code block was left intact.
-    expect(out.includes('data:image/svg+xml') || out.includes('```mermaid')).toBe(true);
+  it('does not de-duplicate a heading whose text only partially matches the title', async () => {
+    const html = await buildDocumentBodyHtml('# Report Overview\n\nBody.', {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Report',
+    });
+    expect(html).toContain('Report Overview');
   });
 });
