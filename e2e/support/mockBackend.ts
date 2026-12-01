@@ -17,6 +17,8 @@
  *   /storage/v1/upload/resumable        → TUS 1.0.0: POST create, HEAD offset,
  *                                         PATCH chunk, DELETE terminate
  *   /functions/v1/chat                  → GET models; POST streams SSE
+ *   /functions/v1/study                 → protocol 2: GET capabilities; POST
+ *                                         transcript / chunk / synthesize
  *
  * Row-level security is simulated exactly like the real policies behave over
  * PostgREST: rows of other users are invisible, so cross-user UPDATE/DELETE
@@ -74,6 +76,18 @@ export interface MockBackendOptions {
   tusPatchDelayMs?: number;
   /** Epoch ms the mock's clock starts at (default: a fixed 2026-06-01 for deterministic tests). */
   clockStart?: number;
+  study?: StudyMockOptions;
+}
+
+export interface StudyMockOptions {
+  /** Number of transcript parts the mock video splits into (default 3, 10 min each). */
+  chunks?: number;
+  /** The video has no captions → 422 no_captions (manual import still works). */
+  noCaptions?: boolean;
+  /** Chunk indexes that fail once with model_busy-like non-retryable errors (then succeed). */
+  failChunksOnce?: number[];
+  /** Delay per chunk call in ms (to make progress observable). */
+  chunkDelayMs?: number;
 }
 
 function b64url(input: string): string {
@@ -170,6 +184,7 @@ export class MockBackend {
     if (url.pathname.startsWith('/storage/v1/upload/resumable')) return this.tusHandle(route, url, method);
     if (url.pathname.startsWith('/storage/v1/')) return this.storageHandle(route, url, method, json);
     if (url.pathname.startsWith('/functions/v1/chat')) return this.chatHandle(route, method, json);
+    if (url.pathname.startsWith('/functions/v1/study')) return this.studyHandle(route, method, json);
     return json(404, { message: `no mock for ${url.pathname}` });
   }
 
@@ -449,6 +464,70 @@ export class MockBackend {
     await new Promise(r => setTimeout(r, Math.min(words.length, 40) * (this.chat.wordDelayMs ?? 15)));
     const frames = words.map((w, i) => `data: ${JSON.stringify({ choices: [{ delta: { content: (i ? ' ' : '') + w } }] })}\n\n`).join('') + 'data: [DONE]\n\n';
     return route.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream', 'x-model-used': 'gpt-oss-120b', 'x-model-name': 'GPT OSS 120B', 'x-route-category': 'conversation', 'access-control-expose-headers': 'X-Model-Used, X-Model-Name, X-Route-Category' }, body: frames });
+  }
+
+  // ── Study (protocol 2) ─────────────────────────────────────────────────────
+
+  private studyFailed = new Set<number>();
+
+  private async studyHandle(route: MockRoute, method: string, json: (s: number, b: unknown) => Promise<void>) {
+    const request = route.request();
+    const opts = this.opts.study ?? {};
+    // The Functions gateway rejects calls without the project's publishable key.
+    if (!request.headers()['apikey']) return json(401, { msg: 'No API key found in request', code: 'unauthorized' });
+    if (!this.userFrom(request)) return json(401, { error: 'Unauthorized', code: 'unauthorized', request_id: 'e2e' });
+    if (method === 'GET') return json(200, { ok: true, service: 'study', protocol: 2, limits: { maxChunks: 40, maxChunkText: 26000, maxImportChars: 1000000 } });
+    const body = JSON.parse(request.postData() || '{}');
+    const parts = opts.chunks ?? 3;
+    if (body.action === 'transcript') {
+      if (body.manual) {
+        const lines = String(body.manual.text ?? '').split(/\n+/).map((l: string) => l.trim()).filter(Boolean);
+        if (!lines.length) return json(400, { error: 'empty', code: 'import_empty', request_id: 'e2e' });
+        return json(200, {
+          protocol: 2, videoId: null, source: 'import', title: body.manual.title ?? null, durationSeconds: null,
+          track: { language: null, kind: 'import', format: 'plain' }, timed: false, totalSegments: lines.length, totalChars: lines.join(' ').length,
+          transcriptStart: null, transcriptEnd: null,
+          chunks: [{ index: 0, start: 0, end: 0, contextLines: 0, segments: lines.length, text: lines.join('\n') }],
+          coveredSegments: lines.length, omitted: [],
+        });
+      }
+      if (opts.noCaptions) return json(422, { error: 'This video has no captions.', code: 'no_captions', fallback: 'manual_transcript', retryable: false, request_id: 'e2e' });
+      return json(200, {
+        protocol: 2, videoId: 'dQw4w9WgXcQ', source: 'youtube', title: 'Thermodynamics lecture', durationSeconds: parts * 600,
+        track: { language: 'en', kind: 'manual', format: null }, timed: true, totalSegments: parts * 150, totalChars: parts * 8000,
+        transcriptStart: 0, transcriptEnd: parts * 600,
+        chunks: Array.from({ length: parts }, (_, i) => ({ index: i, start: i * 600, end: i * 600 + 600, contextLines: i ? 4 : 0, segments: 150, text: `[${i * 10}:00] part ${i} of the lecture` })),
+        coveredSegments: parts * 150, omitted: [],
+      });
+    }
+    if (body.action === 'chunk') {
+      const i = Number(body.chunk?.index);
+      if (opts.chunkDelayMs) await new Promise(r => setTimeout(r, opts.chunkDelayMs));
+      if (opts.failChunksOnce?.includes(i) && !this.studyFailed.has(i)) {
+        this.studyFailed.add(i);
+        return json(422, { error: 'The study models returned incomplete notes.', code: 'invalid_request', retryable: false, request_id: 'e2e' });
+      }
+      const timed = body.chunk?.timed !== false;
+      const t = (s: number) => (timed ? s : null);
+      const hindi = body.language === 'Hindi';
+      const topics = ['First law of thermodynamics', 'Entropy', 'Heat engines', 'Carnot cycle', 'Refrigerators', 'Third law'];
+      return json(200, {
+        index: i, model: 'mock-model',
+        notes: {
+          summary: hindi ? `भाग ${i + 1} का सारांश।` : `Part ${i + 1} explains ${topics[i % topics.length]}.`,
+          sections: [{ heading: hindi ? `${topics[i % topics.length]} (हिंदी)` : topics[i % topics.length], timestamp: t(i * 600 + 15), points: [`Key idea ${i + 1} from the lecture`, `Detail ${i + 1}: energy is tracked carefully`], explanation: i === 0 ? 'Energy is like money in a bank account: it moves but the total is conserved.' : null, examples: i === 1 ? ['Ice melting in a warm room'] : [] }],
+          definitions: [{ term: `Term ${i + 1}`, definition: `Definition from part ${i + 1}`, timestamp: t(i * 600 + 40) }],
+          keyConcepts: [{ text: `Concept ${i + 1}`, timestamp: t(i * 600 + 60) }],
+          facts: [], formulas: i === 0 ? [{ latex: '\\Delta U = Q - W', meaning: 'change in internal energy', timestamp: t(90) }] : [],
+          quiz: [{ question: `What does part ${i + 1} explain?`, options: ['Nothing', topics[i % topics.length], 'Optics', 'Genetics'], answerIndex: 1, explanation: `Part ${i + 1} covers ${topics[i % topics.length]}.`, timestamp: t(i * 600 + 30) }],
+          flashcards: [{ front: `Term ${i + 1}`, back: `Definition from part ${i + 1}`, timestamp: t(i * 600 + 40) }],
+        },
+      });
+    }
+    if (body.action === 'synthesize') {
+      return json(200, { model: 'mock-model', synthesis: { title: 'Thermodynamics study guide', mainTopic: 'Energy, heat and entropy', overview: (body.outline?.summaries ?? []).join(' '), revisionSummary: ['Energy is conserved', 'Entropy tends to increase'] } });
+    }
+    return json(400, { error: 'Unknown study action.', code: 'invalid_request', request_id: 'e2e' });
   }
 }
 

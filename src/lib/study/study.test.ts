@@ -1,89 +1,228 @@
 /**
- * Offline tests for the study client: URL parsing, function URL derivation and
- * the localStorage cache (jsdom localStorage, no network).
+ * Study client: URL parsing, request headers (apikey!), error mapping,
+ * protocol detection and the versioned localStorage history.
  */
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest';
+
+vi.mock('../supabase', () => ({
+  SUPABASE_URL: 'https://x.supabase.co',
+  SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
+  supabase: { auth: { getSession: vi.fn(async () => ({ data: { session: { access_token: 'jwt-token' } } })) } },
+}));
+
 import {
-  forgetStudyResult,
-  loadStudyCache,
-  parseVideoId,
-  rememberStudyResult,
-  watchUrl,
-  type StudyResult,
+  describeLink, findStudyEntry, forgetStudyEntry, hashText, legacyEntry, loadStudyCache, parseVideoId,
+  rememberStudyEntry, requestChunkNotes, requestTranscript, resetStudyProtocol, StudyError, studyCacheKey,
+  studyErrorMessage, studyHeaders, studyProtocol, STUDY_FUNCTION_URL, watchUrl,
 } from './study';
+import { setLanguage } from '../i18n';
+import type { StudyEntry } from './types';
+
+const reply = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
 
 describe('parseVideoId', () => {
   it('accepts watch URLs with extra params', () => {
     expect(parseVideoId('https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42')).toBe('dQw4w9WgXcQ');
     expect(parseVideoId('https://youtube.com/watch?v=dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('https://m.youtube.com/watch?feature=share&v=dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('youtube.com/watch?v=dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
   });
 
-  it('accepts shorts, youtu.be, embed and bare ids', () => {
+  it('accepts shorts, youtu.be, embed, live and bare ids', () => {
     expect(parseVideoId('https://www.youtube.com/shorts/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
-    expect(parseVideoId('https://youtu.be/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
-    expect(parseVideoId('https://www.youtube.com/embed/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('https://youtu.be/dQw4w9WgXcQ?si=abc')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('https://www.youtube.com/embed/dQw4w9WgXcQ?start=10')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
+    expect(parseVideoId('https://www.youtube.com/live/dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
     expect(parseVideoId('dQw4w9WgXcQ')).toBe('dQw4w9WgXcQ');
   });
 
   it('rejects non-YouTube and malformed input', () => {
     expect(parseVideoId('https://example.com/watch?v=dQw4w9WgXcQ')).toBeNull();
     expect(parseVideoId('https://www.youtube.com/watch?v=short')).toBeNull();
+    expect(parseVideoId('https://www.youtube.com/channel/UCdQw4w9WgXcQ')).toBeNull();
+    expect(parseVideoId('https://www.youtube.com/playlist?list=PL123')).toBeNull();
     expect(parseVideoId('hello world')).toBeNull();
     expect(parseVideoId('')).toBeNull();
+  });
+
+  it('describes the link shape for the input hint', () => {
+    expect(describeLink('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe('watch');
+    expect(describeLink('https://youtube.com/shorts/dQw4w9WgXcQ')).toBe('shorts');
+    expect(describeLink('https://youtu.be/dQw4w9WgXcQ')).toBe('short-link');
+    expect(describeLink('https://www.youtube.com/embed/dQw4w9WgXcQ')).toBe('embed');
+    expect(describeLink('dQw4w9WgXcQ')).toBe('id');
+    expect(describeLink('https://vimeo.com/1')).toBeNull();
   });
 });
 
 describe('watchUrl', () => {
   it('builds a timestamped watch link', () => {
     expect(watchUrl('dQw4w9WgXcQ', 95)).toBe('https://youtu.be/dQw4w9WgXcQ?t=95');
+    expect(watchUrl('dQw4w9WgXcQ', 95.9)).toBe('https://youtu.be/dQw4w9WgXcQ?t=95');
   });
 
-  it('omits the timestamp when unknown', () => {
+  it('omits the timestamp when unknown or zero', () => {
     expect(watchUrl('dQw4w9WgXcQ', null)).toBe('https://youtu.be/dQw4w9WgXcQ');
     expect(watchUrl('dQw4w9WgXcQ', -1)).toBe('https://youtu.be/dQw4w9WgXcQ');
+    expect(watchUrl('dQw4w9WgXcQ', 0)).toBe('https://youtu.be/dQw4w9WgXcQ');
   });
 });
 
-describe('study cache', () => {
-  const pack: StudyResult = {
-    videoId: 'dQw4w9WgXcQ',
-    pack: { title: 'T', summary: 'S', notes: [], quiz: [], flashcards: [] },
-  };
+describe('study requests', () => {
+  const fetchMock = vi.fn();
+  beforeEach(() => { fetchMock.mockReset(); vi.stubGlobal('fetch', fetchMock); resetStudyProtocol(); });
+  afterEach(() => { vi.unstubAllGlobals(); setLanguage('en'); });
 
-  beforeEach(() => {
-    localStorage.clear();
+  it('sends the publishable key as apikey alongside the bearer token (regression)', async () => {
+    const headers = await studyHeaders();
+    expect(headers.apikey).toBe('sb_publishable_test');
+    expect(headers.Authorization).toBe('Bearer jwt-token');
+
+    fetchMock.mockResolvedValueOnce(reply(200, { notes: { sections: [{ heading: 'h' }] } }));
+    await requestChunkNotes({ language: 'English', title: null, chunk: { index: 0, total: 1, start: 0, end: 1, text: 't', contextLines: 0, timed: true } });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(STUDY_FUNCTION_URL);
+    expect(url).toBe('https://x.supabase.co/functions/v1/study');
+    expect((init.headers as Record<string, string>).apikey).toBe('sb_publishable_test');
+    expect(JSON.parse(init.body).action).toBe('chunk');
+  });
+
+  it('keeps the specific server error code and the manual-transcript fallback hint', async () => {
+    fetchMock.mockResolvedValueOnce(reply(422, { error: 'no captions', code: 'no_captions', fallback: 'manual_transcript', retryable: false, request_id: 'r1' }));
+    const err = await requestTranscript({ url: 'dQw4w9WgXcQ', language: 'English' }).catch((e) => e);
+    expect(err).toBeInstanceOf(StudyError);
+    expect(err.code).toBe('no_captions');
+    expect(err.status).toBe(422);
+    expect(err.retryable).toBe(false);
+    expect(err.fallback).toBe('manual_transcript');
+    expect(err.message).toMatch(/no captions or subtitles/);
+    expect(err.message).toMatch(/paste a transcript/i);
+    expect(err.detail).toBe('request r1');
+  });
+
+  it('marks busy models as retryable and honours Retry-After', async () => {
+    fetchMock.mockResolvedValueOnce(reply(503, { error: 'busy', code: 'model_busy' }, { 'Retry-After': '7' }));
+    const err = await requestChunkNotes({ language: 'English', title: null, chunk: { index: 0, total: 1, start: 0, end: 1, text: 't', contextLines: 0, timed: true } }).catch((e) => e);
+    expect(err.code).toBe('model_busy');
+    expect(err.retryable).toBe(true);
+    expect(err.retryAfterMs).toBe(7000);
+  });
+
+  it('maps network failures and non-JSON error bodies', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const net = await requestTranscript({ url: 'dQw4w9WgXcQ', language: 'English' }).catch((e) => e);
+    expect(net.code).toBe('network');
+    expect(net.retryable).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(new Response('<html>bad gateway</html>', { status: 502 }));
+    const gw = await requestTranscript({ url: 'dQw4w9WgXcQ', language: 'English' }).catch((e) => e);
+    expect(gw.code).toBe('internal_error');
+    expect(gw.retryable).toBe(true);
+  });
+
+  it('translates error messages into Hindi when the app language is Hindi', async () => {
+    setLanguage('hi');
+    expect(studyErrorMessage('no_captions')).toMatch(/[\u0900-\u097F]/);
+  });
+
+  it('recognises a legacy server that answers the transcript action with a pack', async () => {
+    fetchMock.mockResolvedValueOnce(reply(200, { videoId: 'dQw4w9WgXcQ', pack: { title: 'T', summary: '', notes: [], quiz: [], flashcards: [] } }));
+    const res = await requestTranscript({ url: 'dQw4w9WgXcQ', language: 'English' });
+    expect(res.kind).toBe('legacy');
+  });
+
+  it('detects protocol 2 from GET and caches the result', async () => {
+    fetchMock.mockResolvedValue(reply(200, { ok: true, protocol: 2 }));
+    expect(await studyProtocol()).toBe(2);
+    expect(await studyProtocol()).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0][1].headers as Record<string, string>).apikey).toBe('sb_publishable_test');
+  });
+
+  it('treats the old GET health response as protocol 1', async () => {
+    fetchMock.mockResolvedValue(reply(200, { ok: true, service: 'study' }));
+    expect(await studyProtocol()).toBe(1);
+  });
+});
+
+describe('study history cache', () => {
+  beforeEach(() => localStorage.clear());
+
+  const entry = (id: string, language = 'English', extra: Partial<StudyEntry> = {}): StudyEntry => ({
+    ...legacyEntry(id, { title: `Video ${id}`, summary: 'S', notes: [{ heading: 'H', body: 'B', timestamp: 0 }], quiz: [], flashcards: [] }, language, null),
+    ...extra,
   });
 
   it('starts empty', () => {
     expect(loadStudyCache()).toEqual([]);
   });
 
-  it('stores, retrieves and de-duplicates results', () => {
-    rememberStudyResult(pack);
-    expect(loadStudyCache()).toHaveLength(1);
-
-    const second = { ...pack, videoId: 'abc12345678' };
-    const entries = rememberStudyResult(second);
-    expect(entries).toHaveLength(2);
-    expect(loadStudyCache().map((e) => e.videoId)).toEqual(['abc12345678', 'dQw4w9WgXcQ']);
-
-    // Re-generating the same video replaces its entry instead of duplicating.
-    const again = rememberStudyResult(pack);
-    expect(again).toHaveLength(2);
-    expect(loadStudyCache().filter((e) => e.videoId === 'dQw4w9WgXcQ')).toHaveLength(1);
+  it('keys entries by video and language, newest first, without duplicates', () => {
+    rememberStudyEntry(entry('dQw4w9WgXcQ'));
+    rememberStudyEntry(entry('abc12345678'));
+    rememberStudyEntry(entry('dQw4w9WgXcQ', 'Hindi'));
+    expect(loadStudyCache().map((e) => e.key)).toEqual(['dQw4w9WgXcQ:hindi', 'abc12345678:english', 'dQw4w9WgXcQ:english']);
+    rememberStudyEntry(entry('dQw4w9WgXcQ'));
+    const keys = loadStudyCache().map((e) => e.key);
+    expect(keys[0]).toBe('dQw4w9WgXcQ:english');
+    expect(keys.filter((k) => k === 'dQw4w9WgXcQ:english')).toHaveLength(1);
+    expect(findStudyEntry(studyCacheKey('dQw4w9WgXcQ', 'Hindi'))?.language).toBe('Hindi');
   });
 
-  it('removes a result by video id', () => {
-    rememberStudyResult(pack);
-    const next = forgetStudyResult('dQw4w9WgXcQ');
-    expect(next).toEqual([]);
+  it('keeps at most 12 entries', () => {
+    for (let i = 0; i < 15; i++) rememberStudyEntry(entry(`video${String(i).padStart(6, '0')}`));
+    expect(loadStudyCache()).toHaveLength(12);
+  });
+
+  it('removes an entry by key', () => {
+    rememberStudyEntry(entry('dQw4w9WgXcQ'));
+    expect(forgetStudyEntry('dQw4w9WgXcQ:english')).toEqual([]);
     expect(loadStudyCache()).toEqual([]);
+  });
+
+  it('upgrades v1 cache records and marks their coverage unverified', () => {
+    localStorage.setItem('solo-ai-study-packs', JSON.stringify([{
+      videoId: 'dQw4w9WgXcQ',
+      pack: { title: 'Old', summary: 'S', notes: [{ heading: 'H', body: 'B', timestamp: 3 }], quiz: [{ question: 'q', options: ['a', 'b'], answerIndex: 5, explanation: '', timestamp: null }], flashcards: [] },
+    }]));
+    const [e] = loadStudyCache();
+    expect(e.version).toBe(2);
+    expect(e.title).toBe('Old');
+    expect(e.coverage.status).toBe('unverified');
+    expect(e.guide.sections[0].body).toBe('B');
+    // An invalid cached answer index is dropped, never shown as option A.
+    expect(e.guide.quiz).toEqual([]);
   });
 
   it('survives corrupt cache data', () => {
     localStorage.setItem('solo-ai-study-packs', 'not json');
     expect(loadStudyCache()).toEqual([]);
-    localStorage.setItem('solo-ai-study-packs', JSON.stringify([{ garbage: true }, null]));
+    localStorage.setItem('solo-ai-study-packs', JSON.stringify([{ garbage: true }, null, { version: 2, key: 'x' }]));
     expect(loadStudyCache()).toEqual([]);
+  });
+
+  it('drops stored chunk texts before dropping entries when storage is full', () => {
+    const big = entry('dQw4w9WgXcQ', 'English', { chunkTexts: ['x'.repeat(1000)] });
+    const original = Storage.prototype.setItem;
+    let calls = 0;
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      calls++;
+      if (v.includes('xxxxxxxxxx')) throw new DOMException('full', 'QuotaExceededError');
+      return original.call(this, k, v);
+    });
+    const saved = rememberStudyEntry(big);
+    spy.mockRestore();
+    expect(calls).toBeGreaterThan(1);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].chunkTexts).toBeUndefined();
+    expect(loadStudyCache()[0].guide.sections).toHaveLength(1);
+  });
+
+  it('hashes imported transcripts to a stable key', () => {
+    expect(hashText('hello')).toBe(hashText('hello'));
+    expect(hashText('hello')).not.toBe(hashText('hello!'));
+    expect(hashText('hello')).toMatch(/^import-/);
   });
 });

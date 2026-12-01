@@ -1,0 +1,274 @@
+/**
+ * StudyView against a fake protocol-2 study function (fetch stub):
+ * full flow, coverage, language sync, search, manual fallback, history.
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act } from 'react';
+
+vi.mock('../../lib/supabase', () => ({
+  SUPABASE_URL: 'https://x.supabase.co',
+  SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_test',
+  supabase: { auth: { getSession: vi.fn(async () => ({ data: { session: { access_token: 'jwt' } } })) } },
+}));
+// Markdown rendering is async/lazy (react-markdown + KaTeX); a plain-text fallback is shown meanwhile.
+vi.mock('../../lib/exportPdf', () => ({ renderMarkdownToHtml: vi.fn(() => new Promise<string>(() => {})) }));
+
+import { ToastProvider } from '../ui';
+import { setLanguage } from '../../lib/i18n';
+import { resetStudyProtocol } from '../../lib/study/study';
+import { StudyView } from './StudyView';
+
+type Body = Record<string, unknown>;
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+function chunkNotes(index: number, extra: Body = {}) {
+  return {
+    summary: `Summary ${index}.`,
+    sections: [{ heading: index === 0 ? 'Photosynthesis basics' : 'Light reactions', timestamp: index * 600 + 5, points: [index === 0 ? 'Plants convert light into chemical energy' : 'Chlorophyll absorbs red and blue light'], explanation: index === 1 ? 'Think of chlorophyll as a solar panel.' : null, examples: [] }],
+    definitions: [{ term: index === 0 ? 'Chlorophyll' : 'Stroma', definition: 'a definition', timestamp: index * 600 + 20 }],
+    keyConcepts: [], facts: [], formulas: index === 0 ? [{ latex: '6CO_2 + 6H_2O \\rightarrow C_6H_{12}O_6 + 6O_2', meaning: 'overall reaction', timestamp: 90 }] : [],
+    quiz: [{ question: `Question ${index}?`, options: ['a', 'b', 'c', 'd'], answerIndex: 2, explanation: 'because', timestamp: index * 600 + 30 }],
+    flashcards: [{ front: `Front ${index}`, back: `Back ${index}`, timestamp: null }],
+    ...extra,
+  };
+}
+
+function transcriptPlan(chunks = 2, extra: Body = {}) {
+  return {
+    protocol: 2, videoId: 'dQw4w9WgXcQ', source: 'youtube', title: 'Biology lecture', durationSeconds: chunks * 600,
+    track: { language: 'en', kind: 'manual', format: null }, timed: true, totalSegments: chunks * 100, totalChars: 1000,
+    transcriptStart: 0, transcriptEnd: chunks * 600,
+    chunks: Array.from({ length: chunks }, (_, i) => ({ index: i, start: i * 600, end: i * 600 + 600, contextLines: 0, segments: 100, text: `[${i * 10}:00] text ${i}` })),
+    coveredSegments: chunks * 100, omitted: [],
+    ...extra,
+  };
+}
+
+interface Server {
+  bodies: Body[];
+  onTranscript?: (body: Body) => Response;
+  onChunk?: (body: Body) => Response;
+}
+
+function installServer(server: Server) {
+  const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    if (!init || init.method === 'GET') return json(200, { ok: true, protocol: 2 });
+    const body = JSON.parse(String(init.body)) as Body;
+    server.bodies.push(body);
+    if (body.action === 'transcript') return server.onTranscript?.(body) ?? json(200, transcriptPlan());
+    if (body.action === 'chunk') {
+      const chunk = body.chunk as { index: number };
+      return server.onChunk?.(body) ?? json(200, { notes: chunkNotes(chunk.index), index: chunk.index, model: 'm' });
+    }
+    if (body.action === 'synthesize') return json(200, { synthesis: { title: 'Photosynthesis guide', mainTopic: 'How plants make food', overview: 'Overview text.', revisionSummary: ['Light is converted', 'Chlorophyll matters'] }, model: 'm' });
+    return json(400, { code: 'invalid_request', error: 'bad' });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+function renderView() {
+  return render(<ToastProvider><StudyView /></ToastProvider>);
+}
+
+async function generate(url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
+  fireEvent.change(screen.getByTestId('study-url'), { target: { value: url } });
+  fireEvent.click(screen.getByTestId('study-generate'));
+}
+
+describe('StudyView', () => {
+  let server: Server;
+  beforeEach(() => { server = { bodies: [] }; resetStudyProtocol(); });
+  afterEach(() => { vi.unstubAllGlobals(); act(() => setLanguage('en')); });
+
+  it('generates notes from the whole transcript and shows complete coverage', async () => {
+    const fetchMock = installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+
+    expect(screen.getByTestId('study-coverage')).toHaveAttribute('data-status', 'complete');
+    expect(screen.getByTestId('study-coverage')).toHaveTextContent('Complete coverage');
+    expect(screen.getByTestId('study-coverage')).toHaveTextContent('200');
+    expect(screen.getByRole('heading', { name: 'Photosynthesis guide' })).toBeInTheDocument();
+    expect(screen.getAllByTestId('study-section')).toHaveLength(2);
+    expect(screen.getByText('How plants make food')).toBeInTheDocument();
+    expect(within(screen.getByTestId('study-revision')).getByText('Chlorophyll matters')).toBeInTheDocument();
+    expect(screen.getByText('Think of chlorophyll as a solar panel.')).toBeInTheDocument();
+    expect(screen.getAllByText('AI explanation').length).toBeGreaterThan(0);
+    // Section navigation and timestamp jump links.
+    expect(within(screen.getByTestId('study-section-nav')).getAllByRole('link')).toHaveLength(2);
+    const links = screen.getAllByTestId('study-timestamp').map((a) => a.getAttribute('href'));
+    expect(links).toContain('https://youtu.be/dQw4w9WgXcQ?t=605');
+    // Every request carried the publishable key.
+    for (const [, init] of fetchMock.mock.calls) expect((init?.headers as Record<string, string>).apikey).toBe('sb_publishable_test');
+    expect(server.bodies.filter((b) => b.action === 'chunk')).toHaveLength(2);
+  });
+
+  it('switches between Notes, Quiz and Flashcards', async () => {
+    installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    fireEvent.click(screen.getByTestId('study-tab-quiz'));
+    const questions = screen.getAllByTestId('study-quiz-question');
+    expect(questions).toHaveLength(2);
+    fireEvent.click(within(questions[0]).getByRole('button', { name: /c$/ }));
+    expect(screen.getByTestId('study-quiz-score')).toHaveTextContent('1 / 1');
+    fireEvent.click(screen.getByTestId('study-tab-flashcards'));
+    const card = screen.getByTestId('study-flashcard');
+    expect(card).toHaveTextContent('Front 0');
+    fireEvent.click(card);
+    expect(card).toHaveTextContent('Back 0');
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByTestId('study-flashcard')).toHaveTextContent('Front 1'); // new card starts unflipped
+  });
+
+  it('searches within the notes', async () => {
+    installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    fireEvent.change(screen.getByTestId('study-search'), { target: { value: 'chlorophyll absorbs' } });
+    expect(screen.getAllByTestId('study-section')).toHaveLength(1);
+    expect(screen.getByRole('heading', { name: 'Light reactions' })).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('study-search'), { target: { value: 'zzzz' } });
+    expect(screen.queryAllByTestId('study-section')).toHaveLength(0);
+    expect(screen.getByText('Nothing in the notes matches your search.')).toBeInTheDocument();
+  });
+
+  it('shows partial coverage with the missing range and retries only that part', async () => {
+    let fail = true;
+    server.onChunk = (body) => {
+      const { index } = body.chunk as { index: number };
+      if (index === 1 && fail) return json(400, { code: 'invalid_request', error: 'bad part' });
+      return json(200, { notes: chunkNotes(index), index });
+    };
+    installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    const coverage = screen.getByTestId('study-coverage');
+    expect(coverage).toHaveAttribute('data-status', 'partial');
+    expect(coverage).toHaveTextContent('Partial coverage');
+    expect(coverage).toHaveTextContent('100 / 200');
+    expect(coverage).toHaveTextContent('10:00–20:00');
+    expect(coverage).not.toHaveTextContent('Complete coverage');
+
+    fail = false;
+    const before = server.bodies.filter((b) => b.action === 'chunk').length;
+    fireEvent.click(screen.getByTestId('study-retry-missing'));
+    await waitFor(() => expect(screen.getByTestId('study-coverage')).toHaveAttribute('data-status', 'complete'));
+    const retried = server.bodies.filter((b) => b.action === 'chunk').slice(before);
+    expect(retried.map((b) => (b.chunk as { index: number }).index)).toEqual([1]);
+  });
+
+  it('explains missing captions and offers transcript import (no invented notes)', async () => {
+    server.onTranscript = (body) => (body.manual
+      ? json(200, transcriptPlan(1, { videoId: null, source: 'import', title: 'My notes', track: { language: null, kind: 'import', format: 'plain' }, timed: false, transcriptStart: null, transcriptEnd: null }))
+      : json(422, { code: 'no_captions', error: 'none', fallback: 'manual_transcript', retryable: false }));
+    installServer(server);
+    renderView();
+    await generate();
+    const alert = await screen.findByTestId('study-error');
+    expect(alert).toHaveAttribute('data-code', 'no_captions');
+    expect(alert).toHaveTextContent('no captions or subtitles');
+    expect(screen.queryByTestId('study-result')).not.toBeInTheDocument();
+    expect(server.bodies.some((b) => b.action === 'chunk')).toBe(false);
+
+    fireEvent.click(screen.getByTestId('study-use-manual'));
+    fireEvent.change(screen.getByTestId('study-manual-text'), { target: { value: 'Plants make food from light.' } });
+    fireEvent.click(screen.getByTestId('study-generate'));
+    await screen.findByTestId('study-result');
+    const transcriptCall = server.bodies.filter((b) => b.action === 'transcript').at(-1)!;
+    expect(transcriptCall.manual).toMatchObject({ text: 'Plants make food from light.' });
+    expect(screen.getByTestId('study-coverage')).toHaveTextContent('Based on the transcript you imported.');
+    // Untimed import: no timestamp links are shown.
+    expect(screen.queryAllByTestId('study-timestamp')).toHaveLength(0);
+  });
+
+  it('notes language follows the app language (regression)', async () => {
+    installServer(server);
+    renderView();
+    expect(screen.getByTestId('study-language')).toHaveValue('English');
+    act(() => setLanguage('hi'));
+    expect(screen.getByTestId('study-language')).toHaveValue('Hindi');
+    expect(screen.getByRole('heading', { name: 'अभ्यास' })).toBeInTheDocument();
+    await generate();
+    await screen.findByTestId('study-result');
+    expect(server.bodies.filter((b) => b.action === 'chunk').every((b) => b.language === 'Hindi')).toBe(true);
+    expect(screen.getByTestId('study-coverage')).toHaveTextContent('पूरी कवरेज');
+  });
+
+  it('keeps history per video + language and reopens cached notes without spending tokens', async () => {
+    installServer(server);
+    const { unmount } = renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    expect(within(screen.getByTestId('study-history')).getByText('Biology lecture')).toBeInTheDocument();
+    unmount();
+
+    const calls = server.bodies.length;
+    renderView();
+    expect(within(screen.getByTestId('study-history')).getByText('Complete')).toBeInTheDocument();
+    await generate('https://youtu.be/dQw4w9WgXcQ');
+    await screen.findByTestId('study-result');
+    expect(screen.getByText('Loaded from history')).toBeInTheDocument();
+    expect(server.bodies.length).toBe(calls);
+
+    // A different notes language is a different entry.
+    fireEvent.change(screen.getByTestId('study-language'), { target: { value: 'Hindi' } });
+    await generate('https://youtu.be/dQw4w9WgXcQ');
+    await waitFor(() => expect(server.bodies.length).toBeGreaterThan(calls));
+  });
+
+  it('rejects an invalid link before calling the service', async () => {
+    const fetchMock = installServer(server);
+    renderView();
+    await generate('https://vimeo.com/123');
+    expect(screen.getByText('This does not look like a YouTube link.')).toBeInTheDocument();
+    expect((await screen.findByTestId('study-error'))).toHaveAttribute('data-code', 'invalid_url');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not offer a retry for non-retryable errors (no model configured)', async () => {
+    server.onChunk = () => json(503, { code: 'no_model', error: 'none', retryable: false });
+    installServer(server);
+    renderView();
+    await generate();
+    const alert = await screen.findByTestId('study-error');
+    expect(alert).toHaveAttribute('data-code', 'no_model');
+    expect(alert).toHaveTextContent('No free study model is configured yet.');
+    expect(within(alert).queryByRole('button', { name: /Try again/ })).not.toBeInTheDocument();
+  });
+
+  it('does not retry a link the server rejects', async () => {
+    let calls = 0;
+    server.onTranscript = () => { calls++; return json(400, { code: 'invalid_url', error: 'bad' }); };
+    installServer(server);
+    renderView();
+    await generate();
+    const alert = await screen.findByTestId('study-error');
+    expect(alert).toHaveAttribute('data-code', 'invalid_url');
+    expect(alert).toHaveTextContent('Paste a valid YouTube link or video id.');
+    expect(within(alert).queryByRole('button', { name: /Try again/ })).not.toBeInTheDocument();
+    expect(calls).toBe(1);
+  });
+
+  it('copies the notes as Markdown', async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    fireEvent.click(screen.getByTestId('study-copy'));
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    const md = (writeText.mock.calls[0] as unknown as [string])[0];
+    expect(md).toContain('# Photosynthesis guide');
+    expect(md).toContain('[0:05](https://youtu.be/dQw4w9WgXcQ?t=5)');
+    expect(md).toContain('$$\n6CO_2');
+  });
+});
