@@ -222,11 +222,62 @@ jobs:
               cat /tmp/study_probe_headers.txt 2>/dev/null || true
               exit 1 ;;
           esac
-          if ! grep -iqE "^access-control-allow-origin:[[:space:]]*${STUDY_ORIGIN}[[:space:]]*$" /tmp/study_probe_headers.txt; then
-            echo "::error::Missing or incorrect Access-Control-Allow-Origin — expected exactly '${STUDY_ORIGIN}'. Received headers:"
+
+          # Exact header lookup (header names are compared case-insensitively;
+          # values are compared as exact strings — never interpolated into a
+          # regular expression).
+          header_value() {
+            awk -v h="$1" '
+              tolower($0) ~ ("^" tolower(h) ":") {
+                sub(/^[^:]*:[[:space:]]*/, "")
+                sub(/\r$/, "")
+                print
+                exit
+              }' /tmp/study_probe_headers.txt
+          }
+          fail_probe() {
+            echo "::error::$1 Received response headers:"
             cat /tmp/study_probe_headers.txt 2>/dev/null || true
             exit 1
+          }
+
+          acao=$(header_value "Access-Control-Allow-Origin")
+          if [[ "$acao" != "$STUDY_ORIGIN" ]]; then
+            fail_probe "Access-Control-Allow-Origin mismatch — required exactly '${STUDY_ORIGIN}', got '${acao}'."
           fi
+
+          acam=$(header_value "Access-Control-Allow-Methods")
+          acam_list=",${acam// /},"
+          for method in POST OPTIONS GET; do
+            if [[ "$acam_list" != *",${method},"* ]]; then
+              fail_probe "Access-Control-Allow-Methods must allow ${method} for the Study preflight — got '${acam}'."
+            fi
+          done
+
+          acah=$(header_value "Access-Control-Allow-Headers" | tr '[:upper:]' '[:lower:]')
+          acah_list=",${acah// /},"
+          for header in authorization apikey content-type x-client-info; do
+            if [[ "$acah_list" != *",${header},"* ]]; then
+              fail_probe "Access-Control-Allow-Headers must allow '${header}' for the Study preflight — got '${acah}'."
+            fi
+          done
+
           echo "--- preflight response headers ---"
           cat /tmp/study_probe_headers.txt
-          echo "✅ study preflight OK: HTTP 200 with Access-Control-Allow-Origin: ${STUDY_ORIGIN} — the deployed Study worker is serving requests."
+          echo "✅ study preflight OK: HTTP 200, Access-Control-Allow-Origin: ${STUDY_ORIGIN} (exact), methods {GET, POST, OPTIONS} and the Study request headers allowed — the deployed Study worker is serving requests."
+
+      # Unauthenticated POST must be rejected by the gateway's JWT
+      # verification ([functions.study] verify_jwt = true; deploy never passes
+      # --no-verify-jwt). 401 proves enforcement; anything else fails the job.
+      - name: Post-deploy JWT enforcement probe (expect 401)
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+            -H 'Content-Type: application/json' -d '{}' \
+            "https://${SUPABASE_PROJECT_ID}.supabase.co/functions/v1/study") || code=000
+          echo "study unauthenticated POST probe: HTTP ${code}"
+          if [[ "$code" != "401" ]]; then
+            echo "::error::Expected HTTP 401 for an unauthenticated POST (gateway JWT enforcement), got '${code}' (000 = network failure)."
+            exit 1
+          fi
+          echo "✅ study JWT enforcement OK: unauthenticated POST rejected with 401."
