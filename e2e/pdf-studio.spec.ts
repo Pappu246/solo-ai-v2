@@ -208,10 +208,6 @@ if (typeof PromiseCtor.withResolvers !== 'function') {
  * Recursively collect image XObject names from a PDF.js operator list,
  * including images nested inside form XObjects. Chromium's print engine
  * wraps images in form XObjects, so a top-level scan alone misses them.
- *
- * When a `paintFormXObject` operation is encountered, the referenced form
- * XObject is fetched from `page.objs` and its operator list is scanned
- * recursively (with a depth limit to prevent infinite loops).
  */
 async function collectImageNamesFromOps(
   ops: { fnArray: number[]; argsArray: unknown[] },
@@ -251,14 +247,42 @@ async function collectImageNamesFromOps(
 }
 
 /**
+ * Check if a rendered page canvas contains colored (non-grayscale) pixels,
+ * indicating an image is present. Text renders as black/gray; our test
+ * image is a solid blue PNG with significantly different R/G/B channels.
+ * This provides genuine page-level image verification: only pages where
+ * the image actually renders will show colored pixels.
+ */
+function canvasHasColoredPixels(canvas: { width: number; height: number; getContext: (type: string) => { getImageData: (x: number, y: number, w: number, h: number) => { data: Uint8ClampedArray } } | null }): boolean {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
+  const w = canvas.width;
+  const h = canvas.height;
+  if (!w || !h) return false;
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const data = imageData.data;
+  // Sample every 4th pixel for performance; check for colored (non-grayscale) pixels.
+  for (let i = 0; i < data.length; i += 16) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    // Colored pixel: channels differ by more than 25 (grayscale text has
+    // near-equal channels; our blue test image has R=60, G=120, B=200).
+    if (maxC - minC > 25) return true;
+  }
+  return false;
+}
+
+/**
  * Analyze a generated PDF with PDF.js. For each page:
  *   1. Scans the top-level operator list for direct image XObject operations.
- *   2. Recursively scans form XObjects for nested image operations —
- *      Chromium's print engine wraps images in form XObjects, which the
- *      top-level operator list does not expand.
- *   3. Falls back to rendering the page to a canvas and checking for
- *      colored (non-grayscale) pixels if no image operations are found,
- *      providing genuine page-level image verification.
+ *   2. Recursively scans form XObjects for nested image operations.
+ *   3. If no images found via operator list, renders the page to a canvas
+ *      via @napi-rs/canvas and checks for colored pixels — this catches
+ *      images that PDF.js cannot expose through operator lists, providing
+ *      genuine page-level image verification.
  */
 async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -272,9 +296,7 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
     const ops = await page.getOperatorList();
 
     // Collect image names from the top-level operator list AND recursively
-    // scan form XObjects. This gives genuine page-level image detection:
-    // if THIS page's operator list (including nested form XObjects) contains
-    // image operations, the page carries an image.
+    // scan form XObjects.
     const pageObjs = page.objs;
     const imageNames = await collectImageNamesFromOps(ops, pdfjs, pageObjs);
 
@@ -287,6 +309,23 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
         if (obj?.data && obj.width && obj.height) {
           image = { width: obj.width, height: obj.height, data: obj.data };
         }
+      }
+    }
+
+    // Canvas rendering fallback: if PDF.js found no image operations but
+    // the page may still carry an image (wrapped in a form XObject that
+    // PDF.js does not expose), render the page and check for colored pixels.
+    // This is genuine page-level verification: only pages where the image
+    // actually renders will show colored (non-grayscale) pixels.
+    if (imageNames.length === 0) {
+      const { createCanvas } = await import('@napi-rs/canvas');
+      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvas: canvas as never, viewport: viewport as never }).promise;
+      if (canvasHasColoredPixels(canvas as unknown as { width: number; height: number; getContext: (type: string) => { getImageData: (x: number, y: number, w: number, h: number) => { data: Uint8ClampedArray } } | null })) {
+        imageNames.push('rendered-image-pixels');
       }
     }
 
