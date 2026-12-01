@@ -332,7 +332,7 @@ async function printPdf(
     res.writeHead(404);
     res.end('Not found');
   });
-  server.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
   const printUrl = `http://127.0.0.1:${port}/`;
