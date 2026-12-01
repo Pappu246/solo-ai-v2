@@ -21,6 +21,7 @@ import type { Page, Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import http from 'node:http';
 
 const PREVIEW_FRAME = 'iframe[title="Document preview"]';
 const MM_TO_PT = 72 / 25.4;
@@ -299,31 +300,51 @@ async function printPdf(
     .replace(/<style>\s*\.doc \.body[\s\S]*?<\/style>/g, '')
     .replace(/<title>[\s\S]*?<\/title>/i, '');
 
-  // Serve the document and any test images over HTTP via page.route() on the
-  // print page itself. This gives the print page a real HTTP origin, so
-  // Chromium's print engine embeds images as real XObjects. Using file:// for
-  // images does not work — Chromium's print engine treats file:// images
-  // differently and does not embed them as XObjects.
-  const printUrl = 'http://pdf-studio-print.test/';
-  const printPage = await page.context().newPage();
-  await printPage.route('**/*', (route) => {
-    const reqUrl = route.request().url();
-    // Serve test images if their URL matches.
-    if (opts.images) {
-      for (const [imgUrl, buf] of Object.entries(opts.images)) {
-        if (reqUrl === imgUrl || reqUrl.startsWith(imgUrl)) {
-          route.fulfill({ status: 200, contentType: 'image/png', body: buf });
-          return;
-        }
-      }
+  // Serve the document and test images over a real HTTP server. Chromium's
+  // print engine only embeds images as XObjects when they are loaded from a
+  // real HTTP origin — page.route() interception, file://, and data: URLs
+  // all fail to trigger image XObject embedding in the print output.
+  //
+  // Use a mutable HTML variable: bind the server first to get the port,
+  // rewrite image URLs in the HTML to point to the server, then the server
+  // serves the updated HTML on each request.
+  let html = docHtml;
+  const imageMap = new Map<string, Buffer>();
+  if (opts.images) {
+    for (const [url, buf] of Object.entries(opts.images)) {
+      imageMap.set(new URL(url).pathname, buf);
     }
-    // Serve the document HTML for the base URL.
-    if (reqUrl.startsWith(printUrl)) {
-      route.fulfill({ status: 200, contentType: 'text/html', body: docHtml });
+  }
+  const server = http.createServer((req, res) => {
+    const reqUrl = req.url || '';
+    // Serve test images if their URL path matches.
+    if (imageMap.has(reqUrl)) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(imageMap.get(reqUrl));
       return;
     }
-    route.abort();
+    // Serve the document HTML for the root path.
+    if (reqUrl === '/' || reqUrl === '/index.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
   });
+  server.listen(0, '127.0.0.1');
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const printUrl = `http://127.0.0.1:${port}/`;
+  // Rewrite image URLs in the HTML to point to the local server.
+  if (opts.images) {
+    for (const [imgUrl] of Object.entries(opts.images)) {
+      const imgPath = new URL(imgUrl).pathname;
+      html = html.split(imgUrl).join(`http://127.0.0.1:${port}${imgPath}`);
+    }
+  }
+
+  const printPage = await page.context().newPage();
   await printPage.goto(printUrl, { waitUntil: 'networkidle' });
   // Ensure fonts are fully loaded before printing.
   await printPage.evaluate(() => document.fonts.ready);
@@ -335,6 +356,7 @@ async function printPdf(
     printBackground: opts.printBackground ?? true,
   });
   await printPage.close();
+  server.close();
   return readFileSync(pdfPath);
 }
 
