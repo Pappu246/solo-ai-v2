@@ -19,10 +19,11 @@ name: Deploy Supabase Study Function
 # protection rule (verified via the REST API: protection_rules == []), so no
 # enforced manual-approval gate exists for automatic deployments. Until such a
 # rule exists, production deployment here is deliberately manual-only:
-#   - pushes to main touching Study or its transitive deps run the validation
-#     job only (Deno check + the existing Study test suite);
+#   - pushes to main touching Study or its transitive deps, and pull requests
+#     targeting main with the same paths, run the validation job only
+#     (Deno check + the existing Study test suite);
 #   - `deploy-production` runs exclusively on `workflow_dispatch`, from `main`,
-#     after validation passes.
+#     after validation passes — a pull request can never deploy production.
 # If a required-reviewer rule is later added to the Production environment,
 # the `if:` guard can be relaxed while keeping `environment: Production`.
 
@@ -53,13 +54,28 @@ on:
       - "supabase/config.toml"
       # This workflow.
       - ".github/workflows/deploy-supabase-study.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      # Identical to the push paths — keep the two lists in sync.
+      - "supabase/functions/study/**"
+      - "supabase/functions/chat/providers.ts"
+      - "supabase/functions/chat/agent.ts"
+      - "supabase/functions/chat/context-prompt.ts"
+      - "supabase/functions/chat/validation.ts"
+      - "supabase/functions/shared/access.ts"
+      - "supabase/functions/shared/cors.ts"
+      - "supabase/functions/shared/usage.ts"
+      - "supabase/functions/shared/fixed_window_rate_limit.ts"
+      - "supabase/config.toml"
+      - ".github/workflows/deploy-supabase-study.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-supabase-study
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -169,23 +185,48 @@ jobs:
       - name: List deployed functions (audit version bump)
         run: supabase functions list --project-ref "$SUPABASE_PROJECT_ID"
 
-      # Boot probe, no authentication and no generation performed:
-      #   401/400/403 → function booted; gateway JWT enforcement active.
-      #   503         → still BOOT_ERROR (the exact production failure this
-      #                 workflow exists to fix).
-      - name: Post-deploy boot probe (expect 401, not 503)
+      # Real CORS preflight against the deployed study route. OPTIONS is
+      # answered by the Study function's own handler BEFORE authentication
+      # (study/handler.ts: `if (req.method === 'OPTIONS') …`), so this
+      # exercises the running Study worker without disabling JWT verification
+      # and without exposing any secret. Every failure mode is fatal:
+      #   HTTP 503  → still BOOT_ERROR (the exact production failure this
+      #               workflow exists to fix);
+      #   HTTP 000  → network failure reaching the functions endpoint;
+      #   other     → unexpected gateway/function behaviour;
+      #   missing or incorrect Access-Control-Allow-Origin → the preflight is
+      #               not served correctly for the production origin.
+      - name: Post-deploy CORS preflight probe (study OPTIONS handler)
+        env:
+          STUDY_ORIGIN: https://solo-ai-v2-mu.vercel.app
         run: |
           set -euo pipefail
-          code=$(curl -s -o /dev/null -w '%{http_code}' \
-            "https://${SUPABASE_PROJECT_ID}.supabase.co/functions/v1/study" || true)
-          echo "study probe: HTTP $code"
+          code=$(curl -sS -o /tmp/study_probe_body.txt -D /tmp/study_probe_headers.txt \
+            --max-time 30 -X OPTIONS \
+            -H "Origin: ${STUDY_ORIGIN}" \
+            -H "Access-Control-Request-Method: POST" \
+            -H "Access-Control-Request-Headers: authorization, apikey, content-type, x-client-info" \
+            -w '%{http_code}' \
+            "https://${SUPABASE_PROJECT_ID}.supabase.co/functions/v1/study") || code=000
+          echo "study OPTIONS preflight: HTTP ${code}"
           case "$code" in
-            401|400|403)
-              echo "✅ study booted — gateway verified JWT enforcement and rejected the unauthenticated probe." ;;
+            200) ;;
             000)
-              echo "::warning::Could not reach the functions endpoint from the runner; verify manually." ;;
+              echo "::error::Network failure — could not reach https://${SUPABASE_PROJECT_ID}.supabase.co/functions/v1/study from the runner."
+              exit 1 ;;
             503)
-              echo "::error::study still returns HTTP 503 BOOT_ERROR after deploy — inspect function logs." ;;
+              echo "::error::study still returns HTTP 503 BOOT_ERROR after deploy — inspect the function logs in Supabase."
+              exit 1 ;;
             *)
-              echo "::warning::Unexpected HTTP $code from study — inspect function logs." ;;
+              echo "::error::Unexpected HTTP ${code} from the study route (expected 200 from its OPTIONS preflight handler)."
+              cat /tmp/study_probe_headers.txt 2>/dev/null || true
+              exit 1 ;;
           esac
+          if ! grep -iqE "^access-control-allow-origin:[[:space:]]*${STUDY_ORIGIN}[[:space:]]*$" /tmp/study_probe_headers.txt; then
+            echo "::error::Missing or incorrect Access-Control-Allow-Origin — expected exactly '${STUDY_ORIGIN}'. Received headers:"
+            cat /tmp/study_probe_headers.txt 2>/dev/null || true
+            exit 1
+          fi
+          echo "--- preflight response headers ---"
+          cat /tmp/study_probe_headers.txt
+          echo "✅ study preflight OK: HTTP 200 with Access-Control-Allow-Origin: ${STUDY_ORIGIN} — the deployed Study worker is serving requests."
