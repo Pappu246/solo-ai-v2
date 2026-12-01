@@ -93,6 +93,11 @@ export interface StudyMockOptions {
    * every POST → one single-call `{ pack, videoId }` with no coverage, whatever `action` says.
    */
   legacy?: boolean;
+  /**
+   * The capability probe (GET) fails with 503, so the client cannot tell which protocol is
+   * deployed (protocol 0). POSTs are still answered by the protocol-2 mock.
+   */
+  probeFails?: boolean;
 }
 
 function b64url(input: string): string {
@@ -487,6 +492,9 @@ export class MockBackend {
       if (method === 'GET') return json(200, { ok: true });
       const legacyBody = JSON.parse(request.postData() || '{}');
       this.studyLegacyPosts.push(legacyBody);
+      // Caption failures exactly as the v1 function returns them: HTTP 400, no fallback hint.
+      if (/noCaptions1/.test(String(legacyBody.url ?? ''))) return json(400, { error: 'This video has no captions or subtitles to study from.', code: 'no_captions', request_id: 'e2e' });
+      if (/unavailabl1/.test(String(legacyBody.url ?? ''))) return json(400, { error: 'This video is not available.', code: 'video_unavailable', request_id: 'e2e' });
       if (!/dQw4w9WgXcQ/.test(String(legacyBody.url ?? ''))) return json(400, { error: 'Please paste a valid YouTube link or video id.', code: 'invalid_url', request_id: 'e2e' });
       return json(200, {
         videoId: 'dQw4w9WgXcQ',
@@ -501,6 +509,7 @@ export class MockBackend {
         },
       });
     }
+    if (method === 'GET' && opts.probeFails) return json(503, { error: 'Service temporarily unavailable.', code: 'internal_error', request_id: 'e2e' });
     if (method === 'GET') return json(200, { ok: true, service: 'study', protocol: 2, limits: { maxChunks: 40, maxChunkText: 26000, maxImportChars: 1000000 } });
     const body = JSON.parse(request.postData() || '{}');
     const parts = opts.chunks ?? 3;

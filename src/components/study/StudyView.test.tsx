@@ -175,6 +175,9 @@ describe('StudyView', () => {
     const alert = await screen.findByTestId('study-error');
     expect(alert).toHaveAttribute('data-code', 'no_captions');
     expect(alert).toHaveTextContent('no captions or subtitles');
+    // Protocol 2 confirmed + server fallback: the import suggestion and action are offered.
+    expect(alert).toHaveTextContent('You can paste a transcript or upload a subtitle file instead.');
+    expect(screen.getByRole('tab', { name: 'Paste transcript / subtitles' })).toBeInTheDocument();
     expect(screen.queryByTestId('study-result')).not.toBeInTheDocument();
     expect(server.bodies.some((b) => b.action === 'chunk')).toBe(false);
 
@@ -345,6 +348,145 @@ describe('StudyView', () => {
     // The invalid answer index was dropped, not defaulted to option A.
     fireEvent.click(screen.getByTestId('study-tab-quiz'));
     expect(screen.getAllByTestId('study-quiz-question')).toHaveLength(1);
+  });
+
+  describe('manual import is offered only when protocol 2 is confirmed (B2)', () => {
+    /** The deployed v1 function: GET { ok: true }; caption failures are HTTP 400 without a fallback hint. */
+    function installLegacy(code: string, error: string) {
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+        if (!init || init.method === 'GET') return json(200, { ok: true });
+        server.bodies.push(JSON.parse(String(init.body)) as Body);
+        return json(400, { error, code, request_id: 'v1' });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      return fetchMock;
+    }
+
+    function expectNoImportOffer(alert: HTMLElement) {
+      expect(alert).not.toHaveTextContent(/paste|upload/i);
+      expect(screen.queryByTestId('study-use-manual')).not.toBeInTheDocument();
+      expect(screen.queryByRole('tab', { name: 'Paste transcript / subtitles' })).not.toBeInTheDocument();
+      expect(screen.queryByTestId('study-manual-text')).not.toBeInTheDocument();
+    }
+
+    it('v1 + no captions: explains the problem without offering the unsupported import', async () => {
+      installLegacy('no_captions', 'This video has no captions or subtitles to study from.');
+      renderView();
+      expect(await screen.findByTestId('study-legacy-backend')).toBeInTheDocument();
+      expect(screen.queryByRole('tab', { name: 'Paste transcript / subtitles' })).not.toBeInTheDocument();
+      await generate('https://youtu.be/dQw4w9WgXcQ');
+      const alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveAttribute('data-code', 'no_captions');
+      expect(alert).toHaveTextContent('This video has no captions or subtitles, so there is no transcript to study from.');
+      expectNoImportOffer(alert);
+      // Not retryable (the captions will not appear on retry), and still exactly one v1-shaped request.
+      expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+      expect(server.bodies).toEqual([{ url: 'https://youtu.be/dQw4w9WgXcQ', language: 'English' }]);
+    });
+
+    it('v1 + video unavailable: explains the problem without offering the unsupported import', async () => {
+      installLegacy('video_unavailable', 'This video is not available.');
+      renderView();
+      expect(await screen.findByTestId('study-legacy-backend')).toBeInTheDocument();
+      await generate('https://youtu.be/dQw4w9WgXcQ');
+      const alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveAttribute('data-code', 'video_unavailable');
+      expect(alert).toHaveTextContent('This video is not available');
+      expectNoImportOffer(alert);
+    });
+
+    it('v1 + transient caption failure: keeps the retry action, still no import offer', async () => {
+      installLegacy('transcript_unavailable', 'Captions could not be read.');
+      renderView();
+      expect(await screen.findByTestId('study-legacy-backend')).toBeInTheDocument();
+      await generate();
+      const alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveAttribute('data-code', 'transcript_unavailable');
+      expectNoImportOffer(alert);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    });
+
+    it('v2 + no captions in Hindi: the suggestion is translated', async () => {
+      server.onTranscript = () => json(422, { code: 'no_captions', error: 'none', fallback: 'manual_transcript', retryable: false });
+      installServer(server);
+      act(() => setLanguage('hi'));
+      renderView();
+      await generate();
+      const alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveTextContent('इसकी जगह आप ट्रांसक्रिप्ट पेस्ट कर सकते हैं');
+      expect(screen.getByTestId('study-use-manual')).toBeInTheDocument();
+    });
+
+    it('unknown protocol (probe network failure): no import offer even if the server hints one; retry kept', async () => {
+      let transcriptCalls = 0;
+      const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+        if (!init || init.method === 'GET') throw new TypeError('Failed to fetch');
+        const body = JSON.parse(String(init.body)) as Body;
+        server.bodies.push(body);
+        transcriptCalls++;
+        return transcriptCalls === 1
+          ? json(422, { code: 'no_captions', error: 'none', fallback: 'manual_transcript', retryable: false })
+          : json(502, { code: 'transcript_unavailable', error: 'yt', retryable: true });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      renderView();
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      expect(screen.queryByTestId('study-legacy-backend')).not.toBeInTheDocument();
+      expect(screen.queryByRole('tab', { name: 'Paste transcript / subtitles' })).not.toBeInTheDocument();
+
+      await generate();
+      let alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveAttribute('data-code', 'no_captions');
+      expectNoImportOffer(alert);
+
+      // A transient failure on an unknown service still offers a manual retry (never an automatic one).
+      await generate('https://youtu.be/9bZkp7q19f0');
+      alert = await screen.findByTestId('study-error');
+      await waitFor(() => expect(alert).toHaveAttribute('data-code', 'transcript_unavailable'));
+      expectNoImportOffer(alert);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+      expect(server.bodies.filter((b) => b.action === 'transcript')).toHaveLength(2);
+    });
+
+    it('unknown protocol (service unreachable): network error keeps retry and offers no import', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+      renderView();
+      await generate();
+      const alert = await screen.findByTestId('study-error');
+      expect(alert).toHaveAttribute('data-code', 'network');
+      expectNoImportOffer(alert);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    });
+
+    it('v2: imports a pasted transcript', async () => {
+      server.onTranscript = (body) => json(200, transcriptPlan(1, { videoId: null, source: 'import', title: (body.manual as Body).title ?? null, track: { language: null, kind: 'import', format: 'plain' }, timed: false, transcriptStart: null, transcriptEnd: null }));
+      installServer(server);
+      renderView();
+      fireEvent.click(await screen.findByRole('tab', { name: 'Paste transcript / subtitles' }));
+      fireEvent.change(screen.getByTestId('study-manual-text'), { target: { value: 'Energy is conserved.\nEntropy increases.' } });
+      fireEvent.click(screen.getByTestId('study-generate'));
+      await screen.findByTestId('study-result');
+      const call = server.bodies.find((b) => b.action === 'transcript')!;
+      expect(call.manual).toMatchObject({ text: 'Energy is conserved.\nEntropy increases.' });
+      expect(call.url).toBeUndefined();
+      expect(screen.getByTestId('study-coverage')).toHaveTextContent('Based on the transcript you imported.');
+    });
+
+    it('v2: imports an uploaded subtitle file', async () => {
+      const srt = '1\n00:00:01,000 --> 00:00:03,000\nHello class\n';
+      server.onTranscript = () => json(200, transcriptPlan(1, { videoId: null, source: 'import', title: 'lecture', track: { language: null, kind: 'import', format: 'srt' } }));
+      installServer(server);
+      renderView();
+      fireEvent.click(await screen.findByRole('tab', { name: 'Paste transcript / subtitles' }));
+      const file = new File([srt], 'lecture.srt', { type: 'text/plain' });
+      fireEvent.change(screen.getByTestId('study-manual-file'), { target: { files: [file] } });
+      await waitFor(() => expect(screen.getByTestId('study-manual-text')).toHaveValue(srt));
+      expect(screen.getByText('lecture.srt')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('study-generate'));
+      await screen.findByTestId('study-result');
+      const call = server.bodies.find((b) => b.action === 'transcript')!;
+      expect(call.manual).toMatchObject({ text: srt, filename: 'lecture.srt', title: 'lecture' });
+    });
   });
 
   it('shows no legacy label when the updated service is deployed', async () => {

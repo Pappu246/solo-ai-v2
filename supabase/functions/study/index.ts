@@ -3,18 +3,13 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { redactSecrets } from "../chat/providers.ts";
 import { createUsageController, limitsFromEnv } from "../shared/usage.ts";
 import { FixedWindowRateLimiter } from "../shared/fixed_window_rate_limit.ts";
-import { corsHeaders } from "../shared/cors.ts";
+import { studyCors } from "./cors.ts";
 import { resolveAccess, storeFromClient, type QueryClient } from "../shared/access.ts";
 import { createStudyHandler } from "./handler.ts";
 
 const env = (n: string) => Deno.env.get(n);
 
-const cors = (req: Request) =>
-  corsHeaders(req, env("APP_ORIGIN"), {
-    allowMethods: "GET, POST, OPTIONS",
-    allowHeaders: "Content-Type, Authorization, X-Client-Info, Apikey",
-    exposeHeaders: "X-Request-Id",
-  });
+const cors = (req: Request) => studyCors(req, env("APP_ORIGIN"));
 
 function log(id: string, event: string, fields: Record<string, unknown> = {}) {
   const x: Record<string, unknown> = {};

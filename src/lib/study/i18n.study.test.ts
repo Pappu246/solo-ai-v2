@@ -23,6 +23,10 @@ function literals(): string[] {
   const study = readFileSync('src/lib/study/study.ts', 'utf8');
   const start = study.indexOf('const CODE_MESSAGES');
   for (const m of study.slice(start, study.indexOf('};', start)).matchAll(/:\s*'((?:[^'\\]|\\.)+)'/g)) out.add(m[1]);
+  // Shown by the UI via tr(MANUAL_IMPORT_HINT), so the static tr('…') scan cannot see it.
+  const hint = /MANUAL_IMPORT_HINT = '((?:[^'\\]|\\.)+)'/.exec(study);
+  if (!hint) throw new Error('MANUAL_IMPORT_HINT not found');
+  out.add(hint[1]);
   return [...out];
 }
 

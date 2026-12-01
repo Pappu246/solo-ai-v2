@@ -53,6 +53,11 @@ export interface RunOptions {
   backoffMs?: number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
+  /**
+   * Reports what the run learned about the deployed service: the probe result when it is
+   * definitive, or 2 when the service answered with a chunk plan (only protocol 2 does).
+   */
+  onProtocol?: (protocol: 1 | 2) => void;
 }
 
 /** Errors that stop every remaining request (retrying other parts cannot succeed). */
@@ -232,6 +237,7 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
 
   emit({ phase: 'transcript', totalChunks: 0, doneChunks: 0, failedChunks: 0, chunks: [] });
   const protocol = await api.protocol();
+  if (protocol === 1 || protocol === 2) options.onProtocol?.(protocol);
 
   if (protocol === 1) {
     if (options.manual) throw new StudyError(translate('Transcript import needs the updated study service, which is not deployed yet. Please use a YouTube link for now.'), 501, 'unsupported', { retryable: false });
@@ -263,8 +269,10 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
     return entryFromLegacy(transcript.videoId, transcript.pack, language, transcript.coverage, options.url);
   }
   const plan = transcript.plan;
+  if (protocol !== 2) options.onProtocol?.(2);
   if (!plan.chunks.length) {
-    throw new StudyError(translate('This video has no captions or subtitles, so there is no transcript to study from. You can paste a transcript or upload a subtitle file instead.'), 422, 'no_captions');
+    // Only a protocol-2 service answers with a plan, so transcript import is available here.
+    throw new StudyError(translate('This video has no captions or subtitles, so there is no transcript to study from.'), 422, 'no_captions', { fallback: 'manual_transcript' });
   }
 
   const states: ChunkState[] = plan.chunks.map((c) => ({

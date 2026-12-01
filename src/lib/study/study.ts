@@ -65,10 +65,12 @@ export function describeLink(input: string): 'watch' | 'shorts' | 'short-link' |
 /** Error codes the Edge Function can return, mapped to friendly messages. */
 const CODE_MESSAGES: Record<string, string> = {
   invalid_url: 'Paste a valid YouTube link or video id.',
-  no_captions: 'This video has no captions or subtitles, so there is no transcript to study from. You can paste a transcript or upload a subtitle file instead.',
+  // Caption failures describe the problem only. The import suggestion (MANUAL_IMPORT_HINT) is added by the
+  // UI, and only when the deployed service is confirmed to support transcript import (protocol 2).
+  no_captions: 'This video has no captions or subtitles, so there is no transcript to study from.',
   video_unavailable: 'This video is not available (it may be private, removed or blocked in this region).',
-  video_restricted: 'This video is private, members-only or age-restricted, so its captions cannot be read. You can paste a transcript or upload a subtitle file instead.',
-  transcript_unavailable: 'YouTube lists captions for this video but did not return their text. Try again, or paste the transcript / upload a subtitle file instead.',
+  video_restricted: 'This video is private, members-only or age-restricted, so its captions cannot be read.',
+  transcript_unavailable: 'YouTube lists captions for this video but did not return their text. Please try again.',
   network: 'Could not reach YouTube right now. Please try again.',
   no_model: 'No free study model is configured yet.',
   model_busy: 'The free study models are busy right now. Please wait a minute and try again.',
@@ -89,8 +91,11 @@ const CODE_MESSAGES: Record<string, string> = {
 
 /** Codes worth retrying automatically / offering a retry button for. */
 const RETRYABLE = new Set(['network', 'transcript_unavailable', 'model_busy', 'generation_timeout', 'generation_failed', 'invalid_output', 'rate_limited', 'internal_error', 'offline']);
-/** Codes whose recovery is pasting a transcript or uploading subtitles. */
-const MANUAL_FALLBACK = new Set(['no_captions', 'video_restricted', 'transcript_unavailable', 'video_unavailable']);
+/**
+ * Suggestion shown next to a caption failure, only when transcript import is known to work
+ * (protocol 2 confirmed). The legacy v1 service rejects imports, so it is never promised there.
+ */
+export const MANUAL_IMPORT_HINT = 'You can paste a transcript or upload a subtitle file instead.';
 
 export class StudyError extends AppError {
   readonly retryable: boolean;
@@ -100,7 +105,9 @@ export class StudyError extends AppError {
     super(message, status, opts.detail, code);
     this.name = 'StudyError';
     this.retryable = opts.retryable ?? RETRYABLE.has(code);
-    this.fallback = opts.fallback ?? (MANUAL_FALLBACK.has(code) ? 'manual_transcript' : null);
+    // Never inferred from the code: the legacy v1 service returns the same caption codes but cannot
+    // import transcripts. Only an explicit server hint (protocol 2) or the caller sets it.
+    this.fallback = opts.fallback ?? null;
     this.retryAfterMs = opts.retryAfterMs ?? null;
   }
 }

@@ -12,7 +12,7 @@ vi.mock('../supabase', () => ({
 
 import {
   describeLink, findStudyEntry, forgetStudyEntry, hashText, legacyEntry, loadStudyCache, parseVideoId,
-  rememberStudyEntry, requestChunkNotes, requestTranscript, resetStudyProtocol, StudyError, studyCacheKey,
+  rememberStudyEntry, requestChunkNotes, requestLegacyPack, requestTranscript, resetStudyProtocol, StudyError, studyCacheKey,
   studyErrorMessage, studyHeaders, studyProtocol, STUDY_FUNCTION_URL, watchUrl,
 } from './study';
 import { setLanguage } from '../i18n';
@@ -98,8 +98,30 @@ describe('study requests', () => {
     expect(err.retryable).toBe(false);
     expect(err.fallback).toBe('manual_transcript');
     expect(err.message).toMatch(/no captions or subtitles/);
-    expect(err.message).toMatch(/paste a transcript/i);
+    // The message describes the problem only; the import suggestion is added by the UI when
+    // the service is confirmed to support it (B2).
+    expect(err.message).not.toMatch(/paste|upload/i);
     expect(err.detail).toBe('request r1');
+  });
+
+  it('never infers a manual-import fallback from the code alone (legacy v1 error shape, B2)', async () => {
+    // The deployed v1 function answers caption failures with HTTP 400 and no fallback field.
+    for (const code of ['no_captions', 'video_unavailable', 'video_restricted', 'transcript_unavailable']) {
+      fetchMock.mockResolvedValueOnce(reply(400, { error: 'v1 text', code, request_id: 'r2' }));
+      const err = await requestLegacyPack('https://youtu.be/dQw4w9WgXcQ', 'English').catch((e) => e);
+      expect(err).toBeInstanceOf(StudyError);
+      expect(err.code).toBe(code);
+      expect(err.fallback).toBeNull();
+      expect(err.message).not.toMatch(/paste|upload/i);
+    }
+  });
+
+  it('keeps retry available for transient caption failures without promising import', async () => {
+    fetchMock.mockResolvedValueOnce(reply(502, { error: 'yt', code: 'transcript_unavailable', request_id: 'r3' }));
+    const err = await requestLegacyPack('https://youtu.be/dQw4w9WgXcQ', 'English').catch((e) => e);
+    expect(err.retryable).toBe(true);
+    expect(err.fallback).toBeNull();
+    expect(err.message).toMatch(/Please try again/);
   });
 
   it('marks busy models as retryable and honours Retry-After', async () => {

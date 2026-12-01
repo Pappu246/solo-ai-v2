@@ -9,7 +9,7 @@ import { useLanguage, useT } from '../../lib/i18n';
 import { copyRich } from '../../lib/clipboard';
 import {
   describeLink, findStudyEntry, forgetStudyEntry, hashText, loadStudyCache, parseVideoId,
-  rememberStudyEntry, StudyError, studyCacheKey, studyProtocol, watchUrl, type StudyProtocol,
+  MANUAL_IMPORT_HINT, rememberStudyEntry, StudyError, studyCacheKey, studyProtocol, watchUrl, type StudyProtocol,
 } from '../../lib/study/study';
 import { regenerateChunks, runStudy } from '../../lib/study/pipeline';
 import { normalizeText } from '../../lib/study/merge';
@@ -81,6 +81,8 @@ export function StudyView() {
   // Notes language follows the app language whenever the app language changes.
   useEffect(() => { setNotesLanguage(appLanguage === 'hi' ? 'Hindi' : 'English'); }, [appLanguage]);
   useEffect(() => () => abortRef.current?.abort(), []);
+  // Leave import mode if the service turns out not to support it.
+  useEffect(() => { if (backend !== 2) setMode('link'); }, [backend]);
   // Detect the deployed service up front so an environment on the legacy backend says so before any run.
   useEffect(() => {
     let active = true;
@@ -92,6 +94,11 @@ export function StudyView() {
   /** Any operation in flight (a run or a regeneration): inputs and history are locked so results cannot land out of order. */
   const locked = busy || regenerating !== null;
   const legacyBackend = backend === 1;
+  /**
+   * Transcript import is offered only when the service is confirmed to support it (protocol 2).
+   * The legacy v1 service rejects imports, and an unknown service cannot be promised to accept them.
+   */
+  const importAvailable = backend === 2;
   const linkKind = useMemo(() => describeLink(linkInput), [linkInput]);
 
   const show = useCallback((next: StudyEntry, cached: boolean) => {
@@ -137,6 +144,7 @@ export function StudyView() {
         language: notesLanguage,
         onProgress: setProgress,
         signal: controller.signal,
+        onProtocol: setBackend,
       });
       setHistory(rememberStudyEntry(result));
       show(result, false);
@@ -226,6 +234,8 @@ export function StudyView() {
   const ts = (s: number | null | undefined) => (entry?.coverage.timed === false ? null : s);
   const canRegenerate = Boolean(entry && entry.coverage.source !== 'legacy' && entry.chunks.length);
   const failedIndexes = entry ? entry.chunks.filter((c) => c.status !== 'done').map((c) => c.index) : [];
+  /** Offer import as the recovery only when the server suggested it AND the service is confirmed to support it. */
+  const offerImport = Boolean(error?.manualFallback && importAvailable && mode === 'link');
   const correct = g ? Object.entries(answered).filter(([i, pick]) => g.quiz[Number(i)]?.answerIndex === pick).length : 0;
 
   return (
@@ -252,6 +262,7 @@ export function StudyView() {
       <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
         {/* Input card */}
         <form onSubmit={(e) => { e.preventDefault(); void generate(); }} className="rounded-lg border border-border bg-surface p-4 space-y-3" data-testid="study-form">
+          {importAvailable && (
           <div className="flex flex-wrap items-center gap-1 rounded-md bg-surface-2 p-0.5 w-fit" role="tablist">
             {(['link', 'manual'] as Mode[]).map((m) => (
               <button key={m} type="button" role="tab" aria-selected={mode === m} onClick={() => setMode(m)} disabled={locked}
@@ -261,8 +272,9 @@ export function StudyView() {
               </button>
             ))}
           </div>
+          )}
 
-          {mode === 'link' ? (
+          {mode === 'link' || !importAvailable ? (
             <label className="block">
               <span className="sr-only">{tr('YouTube link')}</span>
               <input ref={inputRef} value={linkInput} onChange={(e) => setUrl(e.target.value)} disabled={locked} data-testid="study-url"
@@ -314,12 +326,15 @@ export function StudyView() {
         {/* Error */}
         {error && !busy && (
           <div className="rounded-lg border border-danger/30 bg-danger/10 p-3 space-y-2" role="alert" data-testid="study-error" data-code={error.code}>
-            <p className="text-sm text-danger">{error.message}</p>
+            <p className="text-sm text-danger">
+              {error.message}
+              {offerImport && <> {tr(MANUAL_IMPORT_HINT)}</>}
+            </p>
             <div className="flex flex-wrap gap-2">
               {error.retryable && (
                 <Button size="sm" variant="ghost" onClick={() => void generate({ force: true })} leftIcon={<RefreshCw className="w-4 h-4" />}>{tr('Try again')}</Button>
               )}
-              {error.manualFallback && mode === 'link' && (
+              {offerImport && (
                 <Button size="sm" variant="ghost" onClick={switchToManual} leftIcon={<ClipboardPaste className="w-4 h-4" />} data-testid="study-use-manual">
                   {tr('Paste transcript / subtitles')}
                 </Button>

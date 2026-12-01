@@ -120,6 +120,8 @@ test.describe('study: no captions', () => {
     await page.getByTestId('study-generate').click();
     const error = page.getByTestId('study-error');
     await expect(error).toContainText('This video has no captions or subtitles');
+    // Protocol 2 is confirmed, so the import suggestion is offered.
+    await expect(error).toContainText('You can paste a transcript or upload a subtitle file instead.');
     await expect(page.getByTestId('study-result')).toHaveCount(0);
 
     await page.getByTestId('study-use-manual').click();
@@ -190,15 +192,53 @@ test.describe('study: legacy backend (the deployed v1 function)', () => {
     expect(serious.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
   });
 
-  test('refuses transcript import instead of studying the video captions', async ({ page, backend }) => {
+  test('does not offer transcript import, which the old service cannot do', async ({ page, backend }) => {
     await page.goto('/study');
     await expect(page.getByTestId('study-legacy-backend')).toBeVisible();
-    await page.getByRole('tab', { name: /paste|import/i }).click();
-    await page.getByTestId('study-manual-text').fill('0:00 my own lecture notes\n0:10 second line');
-    await page.getByTestId('study-generate').click();
-    await expect(page.getByTestId('study-error')).toHaveAttribute('data-code', 'unsupported');
-    await expect(page.getByTestId('study-result')).toHaveCount(0);
+    await expect(page.getByRole('tab', { name: /paste|import/i })).toHaveCount(0);
+    await expect(page.getByTestId('study-manual-text')).toHaveCount(0);
+    await expect(page.getByTestId('study-manual-file')).toHaveCount(0);
     expect(backend.studyLegacyPosts).toEqual([]);
+  });
+
+  for (const c of [
+    { name: 'no captions', url: 'https://youtu.be/noCaptions1', code: 'no_captions', text: 'This video has no captions or subtitles, so there is no transcript to study from.' },
+    { name: 'video unavailable', url: 'https://youtu.be/unavailabl1', code: 'video_unavailable', text: 'This video is not available' },
+  ]) {
+    test(`${c.name}: explains the problem without promising an unsupported import`, async ({ page, backend }) => {
+      await page.goto('/study');
+      await expect(page.getByTestId('study-legacy-backend')).toBeVisible();
+      await page.getByTestId('study-url').fill(c.url);
+      await page.getByTestId('study-generate').click();
+      const error = page.getByTestId('study-error');
+      await expect(error).toHaveAttribute('data-code', c.code);
+      await expect(error).toContainText(c.text);
+      await expect(error).not.toContainText(/paste|upload/i);
+      await expect(page.getByTestId('study-use-manual')).toHaveCount(0);
+      await expect(page.getByRole('tab', { name: /paste|import/i })).toHaveCount(0);
+      await expect(page.getByTestId('study-result')).toHaveCount(0);
+      expect(backend.studyLegacyPosts).toEqual([{ url: c.url, language: 'English' }]);
+    });
+  }
+});
+
+test.describe('study: unknown service (capability probe fails)', () => {
+  test.use({ backendOptions: { study: { noCaptions: true, probeFails: true } } });
+
+  test('does not advertise import when it cannot be confirmed to work', async ({ page, backend }) => {
+    await page.goto('/study');
+    await page.getByTestId('study-url').fill(VIDEO);
+    await page.getByTestId('study-generate').click();
+    const error = page.getByTestId('study-error');
+    // The server even hints at import, but the protocol is unconfirmed: no promise, no action.
+    await expect(error).toHaveAttribute('data-code', 'no_captions');
+    await expect(error).not.toContainText(/paste|upload/i);
+    await expect(page.getByTestId('study-use-manual')).toHaveCount(0);
+    await expect(page.getByRole('tab', { name: /paste|import/i })).toHaveCount(0);
+    await expect(page.getByTestId('study-legacy-backend')).toHaveCount(0);
+    // An unconfirmed service gets exactly one request (it might be the paid v1 single call).
+    const posts = backend.log.filter((r) => r.url.startsWith('/functions/v1/study') && r.method === 'POST');
+    expect(posts).toHaveLength(1);
   });
 });
 

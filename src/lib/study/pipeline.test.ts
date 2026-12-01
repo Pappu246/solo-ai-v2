@@ -156,11 +156,46 @@ describe('runStudy', () => {
   });
 
   it('surfaces no_captions with the manual fallback and does not retry it', async () => {
-    const a = api({ transcript: vi.fn(async () => { throw new StudyError('none', 422, 'no_captions'); }) });
+    // A protocol-2 server sends the fallback hint explicitly.
+    const a = api({ transcript: vi.fn(async () => { throw new StudyError('none', 422, 'no_captions', { fallback: 'manual_transcript' }); }) });
     const err = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, ...fast }).catch((e) => e);
     expect(a.transcript).toHaveBeenCalledTimes(1);
     expect(err.code).toBe('no_captions');
     expect(err.fallback).toBe('manual_transcript');
+  });
+
+  it('does not add a manual fallback to legacy v1 caption errors (B2)', async () => {
+    for (const code of ['no_captions', 'video_unavailable']) {
+      const a = api({ protocol: async () => 1, legacy: vi.fn(async () => { throw new StudyError('v1', 400, code); }) });
+      const seen: number[] = [];
+      const err = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, onProtocol: (p) => seen.push(p), ...fast }).catch((e) => e);
+      expect(a.legacy).toHaveBeenCalledTimes(1);
+      expect(err.code).toBe(code);
+      expect(err.fallback).toBeNull();
+      expect(seen).toEqual([1]);
+    }
+  });
+
+  it('an empty chunk plan (protocol 2 only) offers the manual fallback without promising it in the text', async () => {
+    const a = api({ transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: { ...plan(1), chunks: [] } })) });
+    const err = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, ...fast }).catch((e) => e);
+    expect(err.code).toBe('no_captions');
+    expect(err.fallback).toBe('manual_transcript');
+    expect(err.message).not.toMatch(/paste|upload/i);
+  });
+
+  it('reports the protocol it learned: probe result, or 2 when an unknown service answers with a plan', async () => {
+    const seen: number[] = [];
+    await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), onProtocol: (p) => seen.push(p), ...fast });
+    expect(seen).toEqual([2]);
+    seen.length = 0;
+    await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api({ protocol: async () => 0 }), onProtocol: (p) => seen.push(p), ...fast });
+    expect(seen).toEqual([2]);
+    // Unknown probe + failure before any plan: nothing is learned.
+    seen.length = 0;
+    const a = api({ protocol: async () => 0, transcript: vi.fn(async () => { throw new StudyError('none', 400, 'no_captions'); }) });
+    await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, onProtocol: (p) => seen.push(p), ...fast }).catch(() => {});
+    expect(seen).toEqual([]);
   });
 
   it('falls back to a local summary when synthesis fails (built only from notes)', async () => {
