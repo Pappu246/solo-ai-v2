@@ -7,7 +7,7 @@
  * Timing is only ever taken from the file — untimed text yields segments
  * flagged `timed: false`, and no timestamps are invented for it.
  */
-import type { TranscriptSegment } from './youtube.ts';
+import { cleanCaptionText, type TranscriptSegment } from './youtube.ts';
 import { parseTimestamp } from './chunk.ts';
 
 export interface ParsedSubtitles {
@@ -29,12 +29,8 @@ function cueSeconds(label: string): number {
 }
 
 function stripMarkup(text: string): string {
-  return text
-    .replace(/<[^>]+>/g, '')
-    .replace(/\{\\[^}]*\}/g, '')
-    .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+  // Drop ASS/SSA override blocks like {\an8}, then share the caption cleaner (loop-until-stable tag strip + single-pass entity decode).
+  return cleanCaptionText(text.replace(/\{\\[^}]*\}/g, ''));
 }
 
 function parseCues(text: string): TranscriptSegment[] {

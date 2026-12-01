@@ -275,24 +275,47 @@ export function pickTrack(tracks: CaptionTrack[], preferred: string[] = ['en']):
   return rankTracks(tracks, preferred)[0] ?? null;
 }
 
-const XML_ENTITIES: Record<string, string> = {
-  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'",
 };
 
-function decodeEntities(text: string): string {
-  return text
-    .replace(/<[^>]+>/g, '')
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
-      const n = parseInt(hex, 16);
-      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
-    })
-    .replace(/&#(\d+);/g, (_, code) => {
-      const n = Number(code);
-      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
-    })
-    .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (m, name: string) => XML_ENTITIES[name] ?? m)
-    .replace(/\s+/g, ' ')
-    .trim();
+function codePoint(n: number): string {
+  return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
+}
+
+/**
+ * Remove markup tags (a `<` followed by a letter, `/`, `!` or `?`), repeating
+ * until stable so nested fragments like `<scr<b>ipt>` cannot survive.
+ */
+export function stripTags(text: string): string {
+  let prev: string;
+  let out = text;
+  do {
+    prev = out;
+    out = out.replace(/<[a-z/!?][^<>]*>/gi, '');
+  } while (out !== prev);
+  // A leftover `<` that could open a tag (`<script`, `</`, `<!`) is dropped; a
+  // spaced comparison such as `a < b` or `x<5` is real content and is kept.
+  return out.replace(/<(?=[a-z/!?])/gi, '');
+}
+
+/** Decode HTML/XML entities in a single pass, so `&amp;lt;` becomes `&lt;` (never `<`). */
+export function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+|#39);/gi, (m, ref: string) => {
+    if (ref[0] === '#' && ref !== '#39') {
+      return ref[1] === 'x' || ref[1] === 'X' ? codePoint(parseInt(ref.slice(2), 16)) : codePoint(Number(ref.slice(1)));
+    }
+    return NAMED_ENTITIES[ref.toLowerCase()] ?? m;
+  });
+}
+
+/**
+ * Turn caption markup into plain spoken text: strip tags first, then decode
+ * entities once. The result is plain text (an escaped `&lt;b&gt;` in the source
+ * stays visible as the literal text `<b>`) and is never interpreted as HTML.
+ */
+export function cleanCaptionText(text: string): string {
+  return decodeEntities(stripTags(text)).replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -307,7 +330,7 @@ export function parseTimedTextXml(body: string): TranscriptSegment[] {
     try {
       const data = JSON.parse(trimmed) as { events?: { tStartMs?: number; dDurationMs?: number; segs?: { utf8?: string }[] }[] };
       for (const ev of data.events ?? []) {
-        const text = decodeEntities((ev.segs ?? []).map((s) => s.utf8 ?? '').join(''));
+        const text = cleanCaptionText((ev.segs ?? []).map((s) => s.utf8 ?? '').join(''));
         if (text && Number.isFinite(ev.tStartMs)) {
           segments.push({ start: (ev.tStartMs as number) / 1000, duration: Number(ev.dDurationMs ?? 0) / 1000 || 0, text });
         }
@@ -320,7 +343,7 @@ export function parseTimedTextXml(body: string): TranscriptSegment[] {
   while ((match = classic.exec(body)) !== null) {
     const start = Number(match[1]);
     const duration = match[2] !== undefined ? Number(match[2]) : 0;
-    const text = decodeEntities(match[3]);
+    const text = cleanCaptionText(match[3]);
     if (Number.isFinite(start) && text) {
       segments.push({ start, duration: Number.isFinite(duration) ? duration : 0, text });
     }
@@ -330,7 +353,7 @@ export function parseTimedTextXml(body: string): TranscriptSegment[] {
   while ((match = srv3.exec(body)) !== null) {
     const start = Number(match[1]) / 1000;
     const duration = match[2] !== undefined ? Number(match[2]) / 1000 : 0;
-    const text = decodeEntities(match[3]);
+    const text = cleanCaptionText(match[3]);
     if (Number.isFinite(start) && text) segments.push({ start, duration: Number.isFinite(duration) ? duration : 0, text });
   }
   return segments;

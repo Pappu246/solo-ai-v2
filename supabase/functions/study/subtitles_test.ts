@@ -79,3 +79,14 @@ Deno.test("rejects empty and oversized input", () => {
   assertEquals((throws(() => parseSubtitles("   ")) as Error).message, "empty");
   assertEquals((throws(() => parseSubtitles("a".repeat(MAX_IMPORT_CHARS + 1))) as Error).message, "too_large");
 });
+
+Deno.test("subtitle text is cleaned safely: nested tags, single-pass entities, math kept", () => {
+  const srt = `1
+00:00:01,000 --> 00:00:02,000
+{\\an8}<scr<i>ipt>bad</scr</i>ipt> &amp;lt;tag&amp;gt; if a < b
+
+`;
+  const parsed = parseSubtitles(srt, "x.srt");
+  assertEquals(parsed.segments.length, 1);
+  assertEquals(parsed.segments[0].text, "bad &lt;tag&gt; if a < b");
+});

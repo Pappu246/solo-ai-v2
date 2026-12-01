@@ -4,6 +4,7 @@
  */
 import {
   StudyFetchError,
+  cleanCaptionText,
   extractJsonArray,
   fetchTranscript,
   parseTimedTextXml,
@@ -316,4 +317,23 @@ Deno.test("fetchTranscript maps a caption timeout to a network error", async () 
   const error = await (async () => { try { await fetchTranscript("dQw4w9WgXcQ", fetchImpl, { timeoutMs: 20 }); } catch (e) { return e; } })();
   assert(error instanceof StudyFetchError, "should throw StudyFetchError");
   assertEquals(error.code, "network");
+});
+
+Deno.test("cleanCaptionText strips nested tag fragments until none remain", () => {
+  assertEquals(cleanCaptionText("<scr<b>ipt>alert(1)</scr</b>ipt> hi"), "alert(1) hi");
+  assertEquals(cleanCaptionText("a <<b>i>b"), "a b");
+  const out = cleanCaptionText("x <script src=y");
+  assert(!/<[a-z/!?]/i.test(out), `tag opener survived: ${out}`);
+});
+
+Deno.test("cleanCaptionText decodes entities exactly once", () => {
+  // &amp;lt; is the text "&lt;", not "<" (no double-unescaping).
+  assertEquals(cleanCaptionText("Tom &amp;lt;3 &amp;amp; Jerry"), "Tom &lt;3 &amp; Jerry");
+  assertEquals(cleanCaptionText("&#39;quoted&#39; &quot;x&quot; &#x15A; &#65;"), "'quoted' \"x\" \u015A A");
+  assertEquals(cleanCaptionText("&unknown; stays"), "&unknown; stays");
+});
+
+Deno.test("cleanCaptionText keeps real comparisons in the spoken text", () => {
+  assertEquals(cleanCaptionText("if a < b and x<5 then y > 2"), "if a < b and x<5 then y > 2");
+  assertEquals(cleanCaptionText("a &lt; b"), "a < b");
 });

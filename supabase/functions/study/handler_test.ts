@@ -38,7 +38,9 @@ function harness(overrides: Partial<StudyDeps> & {
     response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(CHUNK_NOTES) } }] })));
   const fetchImpl: FetchLike = async (input, init) => {
     fetched.push(`${hostOf(input)}${pathOf(input)}`);
-    return hostOf(input).endsWith("youtube.com") ? youtube(input, init) : model(input, init);
+    const host = hostOf(input);
+    const isYouTube = host === "youtube.com" || host.endsWith(".youtube.com");
+    return isYouTube ? youtube(input, init) : model(input, init);
   };
   const deps: StudyDeps = {
     env: (n) => (n === "GROQ_API_KEY" || n === "OPENROUTER_API_KEY" ? "test-key" : undefined),
