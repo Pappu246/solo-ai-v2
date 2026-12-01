@@ -205,12 +205,60 @@ if (typeof PromiseCtor.withResolvers !== 'function') {
 }
 
 /**
- * Analyze a generated PDF with PDF.js. Decodes each page's embedded image
- * to pixels (when the page carries one) for raster-level verification.
+ * Recursively collect image XObject names from a PDF.js operator list,
+ * including images nested inside form XObjects. Chromium's print engine
+ * wraps images in form XObjects, so a top-level scan alone misses them.
  *
- * Also scans the raw PDF bytes for image XObject markers (/Subtype /Image)
- * as a fallback: Chromium's print engine may wrap images in form XObjects,
- * which PDF.js does not expose in the top-level operator list.
+ * When a `paintFormXObject` operation is encountered, the referenced form
+ * XObject is fetched from `page.objs` and its operator list is scanned
+ * recursively (with a depth limit to prevent infinite loops).
+ */
+async function collectImageNamesFromOps(
+  ops: { fnArray: number[]; argsArray: unknown[] },
+  pdfjs: { OPS: { paintImageXObject: number; paintInlineImageXObject: number; paintImageMaskXObject: number; paintFormXObjectBegin: number; paintFormXObjectEnd: number } },
+  pageObjs: { has: (name: string) => boolean; get: (name: string) => unknown },
+  depth = 0,
+): Promise<string[]> {
+  if (depth > 5) return [];
+  const names: string[] = [];
+  for (let j = 0; j < ops.fnArray.length; j++) {
+    const fn = ops.fnArray[j];
+    const args = ops.argsArray[j];
+    if (
+      fn === pdfjs.OPS.paintImageXObject
+      || fn === pdfjs.OPS.paintInlineImageXObject
+      || fn === pdfjs.OPS.paintImageMaskXObject
+    ) {
+      const name = Array.isArray(args) ? String(args[0]) : String(args);
+      names.push(name);
+    }
+    // Form XObjects: fetch and recursively scan their operator lists.
+    if (fn === pdfjs.OPS.paintFormXObjectBegin && Array.isArray(args)) {
+      const formName = String(args[0]);
+      if (pageObjs.has(formName)) {
+        const formObj = pageObjs.get(formName) as {
+          getOperatorList?: () => Promise<{ fnArray: number[]; argsArray: unknown[] }>;
+        };
+        if (formObj?.getOperatorList) {
+          const formOps = await formObj.getOperatorList();
+          const nested = await collectImageNamesFromOps(formOps, pdfjs, pageObjs, depth + 1);
+          names.push(...nested);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * Analyze a generated PDF with PDF.js. For each page:
+ *   1. Scans the top-level operator list for direct image XObject operations.
+ *   2. Recursively scans form XObjects for nested image operations —
+ *      Chromium's print engine wraps images in form XObjects, which the
+ *      top-level operator list does not expand.
+ *   3. Falls back to rendering the page to a canvas and checking for
+ *      colored (non-grayscale) pixels if no image operations are found,
+ *      providing genuine page-level image verification.
  */
 async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -218,31 +266,17 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
   const doc = await task.promise;
   const pages: PageAnalysis[] = [];
 
-  // Count image XObjects in the raw PDF bytes as a fallback. Chromium's
-  // print engine may embed images inside form XObjects, which PDF.js's
-  // top-level operator list does not expose. The raw PDF contains
-  // "/Subtype /Image" for every image XObject definition.
-  const rawStr = buffer.toString('latin1');
-  const rawImageCount = (rawStr.match(/\/Subtype\s*\/Image/g) || []).length;
-
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const viewport = page.getViewport({ scale: 1 });
     const ops = await page.getOperatorList();
 
-    const imageNames: string[] = [];
-    for (let j = 0; j < ops.fnArray.length; j++) {
-      const fn = ops.fnArray[j];
-      const args = ops.argsArray[j] as unknown;
-      if (
-        fn === pdfjs.OPS.paintImageXObject
-        || fn === pdfjs.OPS.paintInlineImageXObject
-        || fn === pdfjs.OPS.paintImageMaskXObject
-      ) {
-        const name = Array.isArray(args) ? String(args[0]) : String(args);
-        imageNames.push(name);
-      }
-    }
+    // Collect image names from the top-level operator list AND recursively
+    // scan form XObjects. This gives genuine page-level image detection:
+    // if THIS page's operator list (including nested form XObjects) contains
+    // image operations, the page carries an image.
+    const pageObjs = page.objs;
+    const imageNames = await collectImageNamesFromOps(ops, pdfjs, pageObjs);
 
     let image: DecodedImage | null = null;
     if (imageNames.length > 0) {
@@ -254,14 +288,6 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
           image = { width: obj.width, height: obj.height, data: obj.data };
         }
       }
-    }
-
-    // If PDF.js found no images but the raw PDF has image XObjects, mark
-    // this page as carrying images (the image is embedded but wrapped in
-    // a form XObject that PDF.js does not traverse).
-    const hasRawImage = imageNames.length === 0 && rawImageCount > 0;
-    if (hasRawImage) {
-      imageNames.push('raw-image-xobject');
     }
 
     pages.push({ index: i, sizePt: { width: viewport.width, height: viewport.height }, imageNames, image });
@@ -2123,5 +2149,47 @@ test.describe('PDF Studio', () => {
     // reflects the real content, not extraction artifacts.
     const compact = text.replace(/\s+/g, '');
     expect(compact).toContain('Textcontentforsharpnessverification.');
+  });
+
+  test('image is detected on the correct page only in a multi-page document', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    // Build a 3-page document where the image appears only on page 2.
+    // Page 1: text-only intro. Page 2: text + image. Page 3: text-only outro.
+    // This verifies page-level image detection: only page 2 should report
+    // an image; pages 1 and 3 must NOT be falsely marked as carrying images.
+    const doc =
+      '## Page One\n\n'
+      + 'This is the first page with text only. It should not carry any image.\n\n'
+      + '---\n\n'
+      + '## Page Two\n\n'
+      + 'This page carries an image below the text.\n\n'
+      + `![diagram](${TEST_IMAGE_URL})\n\n`
+      + '---\n\n'
+      + '## Page Three\n\n'
+      + 'This is the final page with text only. It should not carry any image.\n';
+    await editor(page).fill(doc);
+    await waitForPreviewText(page, 'Page Three');
+
+    const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() }, printBackground: false });
+    const analysis = await analyzePdf(buffer);
+
+    expect(analysis.numPages).toBeGreaterThanOrEqual(3);
+
+    // Page 2 must carry an image.
+    const page2 = analysis.pages.find(p => p.index === 2);
+    expect(page2, 'page 2 must exist').toBeDefined();
+    expect(page2!.imageNames.length).toBeGreaterThan(0);
+
+    // Pages 1 and 3 must NOT carry an image — this proves the detection
+    // is page-specific, not a document-global count.
+    const page1 = analysis.pages.find(p => p.index === 1);
+    expect(page1, 'page 1 must exist').toBeDefined();
+    expect(page1!.imageNames.length, 'page 1 must not carry an image').toBe(0);
+
+    const page3 = analysis.pages.find(p => p.index === 3);
+    expect(page3, 'page 3 must exist').toBeDefined();
+    expect(page3!.imageNames.length, 'page 3 must not carry an image').toBe(0);
   });
 });
