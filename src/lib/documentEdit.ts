@@ -35,9 +35,11 @@ function escapeText(s: string): string {
     .replace(/~/g, '\\~');
 }
 
-/** Escape a cell value for a GFM table (pipes and newlines). */
+/** Escape a cell value for a GFM table (backslashes, pipes and newlines).
+ *  Backslashes are escaped because GFM uses `\|` as an escaped pipe — a
+ *  literal `\` would otherwise be interpreted as the start of an escape. */
 function escapeCell(s: string): string {
-  return s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 }
 
 /** Escape a value for use inside a double-quoted HTML style attribute. */
@@ -51,9 +53,12 @@ const FONT_SIZE_PT: Record<string, string> = {
   '5': '16pt', '6': '20pt', '7': '24pt',
 };
 
-/** CSS properties that may be carried on a block element (serialized as HTML). */
+/** CSS properties that may be carried on a block element (serialized as HTML).
+ *  Includes margin-top/margin-bottom explicitly: `style.getPropertyValue('margin')`
+ *  returns '' when only a sub-property (e.g. margin-bottom) is set, so the
+ *  sub-properties must be listed for paragraph spacing to survive serialization. */
 const BLOCK_STYLE_PROPS = [
-  'text-align', 'line-height', 'margin', 'text-indent', 'padding',
+  'text-align', 'line-height', 'margin', 'margin-top', 'margin-bottom', 'text-indent', 'padding',
 ] as const;
 
 /** CSS properties that may be carried on an inline span. */
@@ -88,7 +93,9 @@ function inlineContent(node: Node): string {
     out += inlineNode(child);
   });
   // HTML collapses whitespace runs; markdown preserves them literally.
-  out = out.replace(/[ \t]{2,}/g, ' ');
+  // Preserve trailing spaces before newlines — they are markdown hard breaks
+  // (emitted by <br>); collapsing them would turn them into soft breaks.
+  out = out.replace(/[ \t]{2,}(?!\n)/g, ' ');
   return out;
 }
 
@@ -129,11 +136,20 @@ function inlineNode(node: Node): string {
     case 'code':
       return `\`${(el.textContent || '').replace(/`/g, '\\`')}\``;
     case 'br':
-      return ' ';
+      // Markdown hard break: two trailing spaces + newline preserves the
+      // line break through the markdown → render → serialize round-trip.
+      return '  \n';
     case 'img': {
       const src = el.getAttribute('src') || '';
       const safe = safeImgSrc(src);
-      return safe ? `![${el.getAttribute('alt') || ''}](${safe})` : '';
+      if (!safe) return '';
+      const width = el.getAttribute('width');
+      const styleWidth = el.style.width;
+      // Preserve a resized width: as a width attribute (preferred) or an
+      // inline style span wrapper so the resize survives serialization.
+      if (width) return `![${el.getAttribute('alt') || ''}](${safe} "${width}")`;
+      if (styleWidth) return `<span style="width:${escapeAttr(styleWidth)}">![${el.getAttribute('alt') || ''}](${safe})</span>`;
+      return `![${el.getAttribute('alt') || ''}](${safe})`;
     }
     case 'a': {
       const href = safeHref(el.getAttribute('href'));
@@ -169,7 +185,12 @@ function blockContent(el: Element): string {
   if (tag === 'img') {
     const src = el.getAttribute('src') || '';
     const safe = safeImgSrc(src);
-    return safe ? `![${el.getAttribute('alt') || ''}](${safe})` : '';
+    if (!safe) return '';
+    const width = el.getAttribute('width');
+    const styleWidth = (el as HTMLElement).style?.width;
+    if (width) return `![${el.getAttribute('alt') || ''}](${safe} "${width}")`;
+    if (styleWidth) return `<span style="width:${escapeAttr(styleWidth)}">![${el.getAttribute('alt') || ''}](${safe})</span>`;
+    return `![${el.getAttribute('alt') || ''}](${safe})`;
   }
 
   if (/^h[1-6]$/.test(tag)) {
@@ -227,9 +248,19 @@ function tableToMarkdown(table: Element): string {
   const cellText = (cell: Element): string => escapeCell(inlineContent(cell)).trim();
   const headCells = [...(rows[0].querySelectorAll('th,td'))].map(cellText);
   if (headCells.length === 0) return '';
+  // Preserve column alignment: GFM supports `:---` (left), `:---:` (center),
+  // `---:` (right). Read the rendered cell's text-align to emit the right
+  // separator so alignment survives the DOM→markdown round-trip.
+  const headAlignCells = [...(rows[0].querySelectorAll('th,td'))] as HTMLElement[];
+  const seps = headAlignCells.map((cell: HTMLElement) => {
+    const align = (cell.style.textAlign || cell.getAttribute('align') || '').toLowerCase().trim();
+    if (align === 'center') return ':---:';
+    if (align === 'right') return '---:';
+    return '---';
+  });
   const lines: string[] = [];
   lines.push(`| ${headCells.join(' | ')} |`);
-  lines.push(`| ${headCells.map(() => '---').join(' | ')} |`);
+  lines.push(`| ${seps.join(' | ')} |`);
   for (const row of rows.slice(1)) {
     const cells = [...row.querySelectorAll('th,td')].map(cellText);
     // Pad short rows so the table stays rectangular.

@@ -87,9 +87,20 @@ export function dataUrlChars(dataUrl: string): number {
  * Sum the data-URL image payloads embedded in an HTML fragment.
  * Returns the total character cost and the largest single image, so callers
  * can enforce both the per-image and total caps on HTML-pasted images.
+ *
+ * Matches every `data:image/...` URL regardless of encoding or parameters:
+ *   - base64:  `data:image/png;base64,...`
+ *   - non-base64: `data:image/svg+xml,<svg>...`
+ *   - parameterized: `data:image/png;charset=utf-8;base64,...`
+ *
+ * The previous regex only matched `;base64,` directly after the MIME type,
+ * so non-base64 and parameterized data URLs (which `safeImgSrc` accepts)
+ * were not counted, bypassing the image limits.
  */
 export function dataUrlImageChars(html: string): { total: number; max: number } {
-  const re = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g;
+  // Match `data:image/<mime>` followed by optional parameters and a payload.
+  // The payload runs until whitespace or a closing quote/bracket.
+  const re = /data:image\/[a-zA-Z0-9.+-]+(?:;[^,\s]*)?,[^"'\s<>]*/g;
   let total = 0;
   let max = 0;
   let match: RegExpExecArray | null;

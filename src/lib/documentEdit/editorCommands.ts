@@ -72,7 +72,9 @@ export function blockAncestor(node: Node | null, root: Element): HTMLElement | n
   return null;
 }
 
-/** All selected block elements (each top-level selection anchor resolved). */
+/** All block elements intersected by the current selection (start, end, and
+ *  every block between them). Uses `Range.intersectsNode` so middle blocks
+ *  in a multi-block selection are included — not just the start and end. */
 export function selectedBlocks(win: Window): HTMLElement[] {
   const sel = win.getSelection();
   if (!sel || sel.rangeCount === 0) return [];
@@ -80,12 +82,45 @@ export function selectedBlocks(win: Window): HTMLElement[] {
   for (let i = 0; i < sel.rangeCount; i++) {
     const range = sel.getRangeAt(i);
     if (range.collapsed) continue;
+    // Collect every block element inside the common ancestor that the range
+    // intersects. This catches intermediate blocks between start and end.
+    const common = range.commonAncestorContainer as HTMLElement;
+    const walker = win.document.createTreeWalker(common, NodeFilter.SHOW_ELEMENT);
+    let node = walker.nextNode() as HTMLElement | null;
+    while (node) {
+      if (node !== common && range.intersectsNode(node)) {
+        const block = blockAncestor(node, common);
+        if (block && !blocks.includes(block)) blocks.push(block);
+      }
+      node = walker.nextNode() as HTMLElement | null;
+    }
+  }
+  // Also include the start/end block ancestors for robustness.
+  for (let i = 0; i < sel.rangeCount; i++) {
+    const range = sel.getRangeAt(i);
+    if (range.collapsed) continue;
     const start = blockAncestor(range.startContainer, range.commonAncestorContainer as HTMLElement);
     const end = blockAncestor(range.endContainer, range.commonAncestorContainer as HTMLElement);
-    if (start) blocks.push(start);
-    if (end && end !== start) blocks.push(end);
+    if (start && !blocks.includes(start)) blocks.push(start);
+    if (end && !blocks.includes(end)) blocks.push(end);
   }
   return [...new Set(blocks)];
+}
+
+/**
+ * Resolve the block-level ancestor of the current caret, even when the
+ * selection is collapsed. Insertion commands (table, divider, image, code
+ * block) use this so their output lands inside the document content instead
+ * of falling back to document.body (which is never serialized).
+ */
+export function caretBlock(win: Window): HTMLElement | null {
+  const sel = win.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  // For a collapsed selection, resolve the containing block directly.
+  const node = range.startContainer;
+  const root = win.document.body as HTMLElement;
+  return blockAncestor(node, root);
 }
 
 /** Whether the current selection is inside an editable surface. */
@@ -227,6 +262,38 @@ export function applyList(doc: Document, win: Window, type: 'ul' | 'ol' | 'none'
   return true;
 }
 
+/**
+ * Convert the current block(s) to a checklist (task list). Each block becomes
+ * an `<li>` prefixed with a ☐ checkbox marker, wrapped in a single `<ul>`.
+ * Unlike `applyList('ul')`, this produces actual task-list markers so the
+ * checklist control creates a checklist rather than an ordinary bullet list.
+ */
+export function applyChecklist(doc: Document, win: Window): boolean {
+  const blocks = selectedBlocks(win);
+  if (blocks.length === 0) return false;
+  const list = doc.createElement('ul');
+  const firstBlock = blocks[0];
+  for (const block of blocks) {
+    // Skip blocks already inside a <ul> (avoid double-wrapping).
+    if (block.parentElement?.tagName.toLowerCase() === 'ul') continue;
+    const li = doc.createElement('li');
+    li.appendChild(doc.createTextNode('☐ '));
+    while (block.firstChild) li.appendChild(block.firstChild);
+    list.appendChild(li);
+  }
+  // Insert the <ul> before the first selected block, then remove the
+  // original blocks (now empty and replaced by their <li> children in the list).
+  if (firstBlock.parentNode) {
+    firstBlock.parentNode.insertBefore(list, firstBlock);
+  }
+  for (const block of blocks) {
+    if (block.parentNode && block !== list) {
+      block.remove();
+    }
+  }
+  return true;
+}
+
 /** Convert the current block to a blockquote. */
 export function applyBlockquote(doc: Document, win: Window, on: boolean): boolean {
   const blocks = selectedBlocks(win);
@@ -251,19 +318,19 @@ export function applyBlockquote(doc: Document, win: Window, on: boolean): boolea
   return true;
 }
 
-/** Insert a horizontal rule after the current block. */
+/** Insert a horizontal rule after the current block (or the caret's block). */
 export function insertHorizontalRule(doc: Document, win: Window): boolean {
   const blocks = selectedBlocks(win);
-  const anchor = blocks[blocks.length - 1] || (win.document.body as HTMLElement);
+  const anchor = blocks[blocks.length - 1] || caretBlock(win) || (win.document.body as HTMLElement);
   const hr = doc.createElement('hr');
   anchor.after(hr);
   return true;
 }
 
-/** Insert a paragraph (or multiple) after the current block. */
+/** Insert a paragraph (or multiple) after the current block (or the caret's block). */
 export function insertParagraphAfter(doc: Document, win: Window, count = 1): boolean {
   const blocks = selectedBlocks(win);
-  const anchor = blocks[blocks.length - 1] || (win.document.body as HTMLElement);
+  const anchor = blocks[blocks.length - 1] || caretBlock(win) || (win.document.body as HTMLElement);
   let prev = anchor;
   for (let i = 0; i < count; i++) {
     const p = doc.createElement('p');
@@ -290,10 +357,10 @@ export function applyBlockStyle(_doc: Document, win: Window, style: Record<strin
   return true;
 }
 
-/** Insert a small 2×2 table after the current block. */
+/** Insert a small 2×2 table after the current block (or the caret's block). */
 export function insertTableAfter(doc: Document, win: Window, rows = 2, cols = 2): boolean {
   const blocks = selectedBlocks(win);
-  const anchor = blocks[blocks.length - 1] || (win.document.body as HTMLElement);
+  const anchor = blocks[blocks.length - 1] || caretBlock(win) || (win.document.body as HTMLElement);
   const table = doc.createElement('table');
   const head = doc.createElement('tr');
   for (let c = 0; c < cols; c++) {
@@ -336,10 +403,10 @@ export function deleteSelection(_doc: Document, win: Window): boolean {
   return true;
 }
 
-/** Insert an image element after the current block. */
+/** Insert an image element after the current block (or the caret's block). */
 export function insertImageAfter(doc: Document, win: Window, src: string, alt: string, widthPx?: number): boolean {
   const blocks = selectedBlocks(win);
-  const anchor = blocks[blocks.length - 1] || (win.document.body as HTMLElement);
+  const anchor = blocks[blocks.length - 1] || caretBlock(win) || (win.document.body as HTMLElement);
   const img = doc.createElement('img');
   img.setAttribute('src', src);
   img.setAttribute('alt', alt);

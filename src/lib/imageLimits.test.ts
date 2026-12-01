@@ -174,4 +174,43 @@ describe('imageLimits', () => {
       expect(again).toBe(estimated);
     });
   });
+
+  describe('dataUrlImageChars', () => {
+    it('counts base64 data URLs', () => {
+      const html = '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==">';
+      const { total, max } = dataUrlImageChars(html);
+      // Counts the data URL substring, not the full HTML tag.
+      expect(total).toBeGreaterThan(0);
+      expect(total).toBeLessThan(html.length);
+      expect(max).toBe(total);
+    });
+
+    it('counts non-base64 data URLs (fix: parameterized bypass)', () => {
+      const html = '<img src="data:image/svg+xml,<svg></svg>">';
+      const { total, max } = dataUrlImageChars(html);
+      expect(total).toBeGreaterThan(0);
+      expect(max).toBeGreaterThan(0);
+      // The data URL substring is counted, not the full tag.
+      expect(total).toBeLessThan(html.length);
+    });
+
+    it('counts parameterized data URLs (fix: charset bypass)', () => {
+      const html = '<img src="data:image/png;charset=utf-8;base64,iVBORw0KGgoAAAANSUhEUg==">';
+      const { total, max } = dataUrlImageChars(html);
+      expect(total).toBeGreaterThan(0);
+      expect(max).toBeGreaterThan(0);
+    });
+
+    it('counts multiple images and tracks the max', () => {
+      const html = '<img src="data:image/png;base64,AAA"><img src="data:image/png;base64,BBBBBB">';
+      const { total, max } = dataUrlImageChars(html);
+      expect(total).toBeGreaterThan(max);
+    });
+
+    it('returns zero for non-image data URLs', () => {
+      const html = '<img src="data:text/html,<h1>hi</h1>">';
+      const { total } = dataUrlImageChars(html);
+      expect(total).toBe(0);
+    });
+  });
 });

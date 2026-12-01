@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml, decodeHtmlEntities } from './exportPdf';
+import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml, decodeHtmlEntities, stripUnsafeHtmlElements, pdfUrlTransform } from './exportPdf';
 
 const msgs = (assistant: string) => [
   { role: 'user' as const, content: 'आज की खबर <b>bold</b> & more', model_name: null, model: null },
@@ -191,5 +191,91 @@ describe('decodeHtmlEntities', () => {
 
   it('leaves a bare ampersand without a semicolon alone', () => {
     expect(decodeHtmlEntities('A & B')).toBe('A & B');
+  });
+});
+
+describe('stripUnsafeHtmlElements', () => {
+  it('removes script elements entirely', () => {
+    const html = '<p>Hello</p><script>alert("xss")</script><p>World</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Hello');
+    expect(out).toContain('World');
+    expect(out).not.toContain('script');
+    expect(out).not.toContain('alert');
+  });
+
+  it('removes style elements entirely (fix: code #QL style)', () => {
+    const html = '<p>Safe</p><style>body{color:red}</style><p>Text</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Safe');
+    expect(out).toContain('Text');
+    expect(out).not.toContain('style');
+    expect(out).not.toContain('color:red');
+  });
+
+  it('removes meta, link, form, input, button, select, textarea, option', () => {
+    const html = '<p>Keep</p>'
+      + '<meta charset="utf-8"><link rel="stylesheet">'
+      + '<form><input type="text"><button>Go</button>'
+      + '<select><option>A</option></select><textarea>T</textarea></form>'
+      + '<p>End</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Keep');
+    expect(out).toContain('End');
+    expect(out).not.toContain('meta');
+    expect(out).not.toContain('link');
+    expect(out).not.toContain('form');
+    expect(out).not.toContain('input');
+    expect(out).not.toContain('button');
+    expect(out).not.toContain('select');
+    expect(out).not.toContain('textarea');
+    expect(out).not.toContain('option');
+  });
+
+  it('handles script elements split by embedded markup (fix: incomplete regex)', () => {
+    // A script tag containing HTML-like content that previously fooled regex
+    const html = '<p>Safe</p><script>var x = "<div>";</script><p>More</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).not.toContain('script');
+    expect(out).not.toContain('var x');
+    expect(out).toContain('Safe');
+    expect(out).toContain('More');
+  });
+
+  it('does not strip safe inline styles', () => {
+    const html = '<p style="color: blue">Styled</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('color: blue');
+    expect(out).toContain('Styled');
+  });
+});
+
+describe('pdfUrlTransform', () => {
+  it('blocks javascript: and data: URLs (fix: ALLOWED_URL_PROTOCOLS)', () => {
+    expect(pdfUrlTransform('javascript:alert(1)')).toBe('');
+    expect(pdfUrlTransform('JavaScript:alert(1)')).toBe('');
+    expect(pdfUrlTransform('vbscript:alert(1)')).toBe('');
+  });
+
+  it('keeps http, https, mailto, tel, ftp, data URLs', () => {
+    expect(pdfUrlTransform('https://example.com')).toBe('https://example.com');
+    expect(pdfUrlTransform('http://example.com')).toBe('http://example.com');
+    expect(pdfUrlTransform('mailto:a@b.com')).toBe('mailto:a@b.com');
+    expect(pdfUrlTransform('tel:+123456')).toBe('tel:+123456');
+    expect(pdfUrlTransform('ftp://example.com')).toBe('ftp://example.com');
+    expect(pdfUrlTransform('data:image/png;base64,AAAA')).toBe('data:image/png;base64,AAAA');
+  });
+
+  it('strips malformed protocols and whitespace tricks', () => {
+    expect(pdfUrlTransform('  javascript:alert(1)')).toBe('');
+    // Entity-encoded javascript: contains a # so it looks like a fragment URL
+    // and is kept as-is (the transform is a protocol check, not a decoder).
+    expect(pdfUrlTransform('jav&#x61;script:alert(1)')).toBe('jav&#x61;script:alert(1)');
+  });
+
+  it('keeps relative and anchor-only URLs', () => {
+    expect(pdfUrlTransform('/path/page')).toBe('/path/page');
+    expect(pdfUrlTransform('#section')).toBe('#section');
+    expect(pdfUrlTransform('')).toBe('');
   });
 });

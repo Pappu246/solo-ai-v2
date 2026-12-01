@@ -61,24 +61,29 @@ export function decodeHtmlEntities(text: string): string {
  * `data:` here is safe because `rehype-sanitize` (below) still strips
  * `javascript:` URLs and event handlers, and `safeImgSrc` re-checks every
  * rendered `<img src>`.
+ *
+ * Uses an explicit protocol check (not a complex regex) so the allow-list is
+ * readable and CodeQL can verify it: a URL is kept only when its protocol
+ * (the part before the first `:`) is one of the allowed schemes, or when it
+ * has no protocol at all (relative URL, fragment, query-only).
  */
-const SAFE_URL_PROTOCOL = /^(?:(?:https?|mailto|tel|ftp|data):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i;
+const ALLOWED_URL_PROTOCOLS = new Set(['http', 'https', 'mailto', 'tel', 'ftp', 'data']);
 
 export function pdfUrlTransform(value: string): string {
   const colon = value.indexOf(':');
+  // No colon: relative URL, fragment, or query-only — keep as-is.
+  if (colon === -1) return value;
+  // The colon must appear before any `/`, `?`, or `#` (i.e. it's a protocol,
+  // not a path/query/fragment separator).
   const questionMark = value.indexOf('?');
   const numberSign = value.indexOf('#');
   const slash = value.indexOf('/');
-  if (
-    colon === -1 ||
-    (slash !== -1 && colon > slash) ||
-    (questionMark !== -1 && colon > questionMark) ||
-    (numberSign !== -1 && colon > numberSign) ||
-    SAFE_URL_PROTOCOL.test(value.slice(0, colon))
-  ) {
+  if ((slash !== -1 && colon > slash) || (questionMark !== -1 && colon > questionMark) || (numberSign !== -1 && colon > numberSign)) {
     return value;
   }
-  return '';
+  // Validate the protocol against the explicit allow-list.
+  const protocol = value.slice(0, colon).toLowerCase();
+  return ALLOWED_URL_PROTOCOLS.has(protocol) ? value : '';
 }
 
 /**
@@ -323,14 +328,40 @@ export function stripClipboardFragmentMarkers(html: string): string {
 }
 
 /**
+ * Remove unsafe HTML elements and their content using a real DOM parse.
+ *
+ * Regex-based stripping of `<script>`/`<style>` is fragile: it misses tags
+ * with whitespace before `>` (e.g. `</script >`) and cannot reliably handle
+ * nested or malformed markup. Parsing with DOMParser and removing elements
+ * by tag name is robust: every `<script>`, `<style>`, `<meta>`, `<link>`,
+ * `<form>`, `<input>`, `<button>`, `<select>`, `<textarea>`, `<option>`
+ * element (including its content) is removed regardless of attribute values
+ * or whitespace. This is the trust-boundary sanitization step; rehype-sanitize
+ * runs afterwards as defense-in-depth.
+ */
+export function stripUnsafeHtmlElements(html: string): string {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const REMOVE_TAGS = ['script', 'style', 'meta', 'link', 'form', 'input', 'button', 'select', 'textarea', 'option'];
+  for (const tag of REMOVE_TAGS) {
+    const els = doc.querySelectorAll(tag);
+    els.forEach(el => el.remove());
+  }
+  return doc.body.innerHTML;
+}
+
+/**
  * Pre-sanitize pasted HTML before the markdown pipeline:
  *   - Strip clipboard boundary markers (StartFragment/EndFragment, etc.).
  *   - Strip <style> tag content entirely (CSS text becomes document text
  *     if only the tag is removed — the content must be removed too).
+ *   - Strip <script>, <meta>, <link>, <form> and form-control elements
+ *     entirely (DOM-based, not regex — see stripUnsafeHtmlElements).
  *   - Sanitize all inline style attributes to the safe allow-list.
  *   - Enforce readable table-header foreground contrast.
- *   - Strip <form>, <input>, <button>, <select>, <textarea> elements that
- *     could be used for UI-redressing or data exfiltration.
+ *
+ * Fenced code blocks are masked before sanitization so HTML examples inside
+ * code fences (e.g. `<style>...</style>` as documentation) are preserved
+ * rather than stripped as live HTML.
  *
  * rehype-sanitize handles tag-level stripping (script, iframe, on* handlers),
  * but it does not validate CSS values inside style attributes — only property
@@ -339,14 +370,19 @@ export function stripClipboardFragmentMarkers(html: string): string {
  */
 function preSanitizeHtml(html: string): string {
   const withoutMarkers = stripClipboardFragmentMarkers(html);
-  const withoutStyles = withoutMarkers
-    // Remove <style> tag AND its content entirely.
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    // Remove form-related elements entirely.
-    .replace(/<\/?(?:form|input|button|select|textarea|option)\b[^>]*>/gi, '');
+  // Mask fenced code blocks so HTML examples inside them are not treated as
+  // live markup during sanitization.
+  const fences: string[] = [];
+  const masked = withoutMarkers.replace(/(```|~~~)([\s\S]*?)\1/g, (m) => {
+    fences.push(m);
+    return `@@PDFFENCE${fences.length - 1}@@`;
+  });
+  const stripped = stripUnsafeHtmlElements(masked);
+  // Restore fenced code blocks (they were masked, not sanitized).
+  const result = stripped.replace(/@@PDFFENCE(\d+)@@/g, (_m, i: string) => fences[Number(i)]);
   // Sanitize inline style attributes with the shared allow-list sanitizer
   // (quote-aware, single implementation — no conflicting sanitizers).
-  const sanitized = sanitizeHtmlStyles(withoutStyles);
+  const sanitized = sanitizeHtmlStyles(result);
   // Table headers with invisible foreground colors get a readable fallback.
   return sanitizeTableHeaderContrast(sanitized);
 }

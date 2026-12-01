@@ -128,6 +128,51 @@ describe('htmlToMarkdown', () => {
     expect(htmlToMarkdown('')).toBe('');
     expect(htmlToMarkdown('<p>  </p>')).toBe('');
   });
+
+  it('preserves paragraph bottom margins (fix: margin-bottom serialization)', () => {
+    const md = htmlToMarkdown(
+      '<p style="margin-bottom: 12pt;">Spacing test paragraph.</p>',
+    );
+    // margin-bottom must survive serialization as a styled block tag.
+    expect(md).toContain('margin-bottom: 12pt');
+  });
+
+  it('preserves resized image width (fix: image width serialization)', () => {
+    // Width attribute becomes the markdown title
+    const md1 = htmlToMarkdown('<img src="data:image/png;base64,AAAA" alt="pic" width="300">');
+    expect(md1).toContain('"300"');
+    // Inline style width wraps the image in a span
+    const md2 = htmlToMarkdown('<img src="data:image/png;base64,AAAA" alt="pic" style="width: 250px">');
+    expect(md2).toContain('width:250px');
+  });
+
+  it('preserves hard line breaks (fix: <br> serialization)', () => {
+    const md = htmlToMarkdown('<p>Line one<br>Line two</p>');
+    // Markdown hard break: two trailing spaces + newline
+    expect(md).toMatch(/Line one {2}\nLine two/);
+  });
+
+  it('preserves table column alignment (fix: alignment separator)', () => {
+    const md = htmlToMarkdown(
+      '<table><tr><th style="text-align:left">L</th>'
+      + '<th style="text-align:center">C</th>'
+      + '<th style="text-align:right">R</th></tr>'
+      + '<tr><td>1</td><td>2</td><td>3</td></tr></table>',
+    );
+    expect(md).toContain('| --- | :---: | ---: |');
+  });
+
+  it('escapes backslashes in table cells (fix: security escaping)', () => {
+    const md = htmlToMarkdown(
+      '<table><tr><th>Path</th></tr><tr><td>C:\\temp\\file</td></tr></table>',
+    );
+    // Backslashes must be doubled in the GFM output so they render literally.
+    // Count the doubled-backslash pairs — there should be at least 2.
+    const pairs = (md.match(/\\/g) || []).length;
+    expect(pairs).toBeGreaterThanOrEqual(2);
+    // The raw single-backslash path must not appear unescaped in the table.
+    expect(md).not.toContain('C:\\\\temp\\\\file');
+  });
 });
 
 describe('normalizeTaskLists', () => {

@@ -10,7 +10,7 @@ import { Button, Spinner, useToast } from '../ui';
 import { cn } from '../../lib/cn';
 import { useT, getLanguage } from '../../lib/i18n';
 import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
-import { stripClipboardFragmentMarkers } from '../../lib/exportPdf';
+import { stripClipboardFragmentMarkers, stripUnsafeHtmlElements } from '../../lib/exportPdf';
 import { htmlToMarkdown } from '../../lib/documentEdit';
 import {
   MAX_IMAGE_DATA_URL_CHARS,
@@ -39,10 +39,12 @@ import {
   FONT_FAMILIES,
   FONT_SIZES,
   applyBlockStyle,
+  applyChecklist,
   applyHeading,
   applyInlineStyle,
   applyList,
   applyBlockquote,
+  caretBlock,
   deleteSelection,
   execIn,
   insertHorizontalRule,
@@ -124,7 +126,7 @@ export function PdfTool() {
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [redoStack, setRedoStack] = useState<string[]>([]);
   // Currently selected image inside the preview (for resize/delete actions).
-  const [selectedImage, setSelectedImage] = useState<{ widthPx: number } | null>(null);
+  const [selectedImage, setSelectedImage] = useState<{ img: HTMLImageElement; widthPx: number } | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   // Equation editor modal state: the LaTeX source being edited and the math
   // element it belongs to.
@@ -200,16 +202,23 @@ export function PdfTool() {
 
   // Serialize the preview's edited DOM back to markdown. Debounced so
   // continuous typing produces one commit, and the caret is never disturbed.
-  // Read the full `.doc` element (title heading + body) so the title is not
-  // lost when the leading heading was stripped from the body as a duplicate
-  // of the derived title — otherwise editing the preview would drop the
-  // heading from the print source.
+  // Serializes the title heading (`.doc-title`) and the body content, but NOT
+  // the template chrome (subtitle `.doc-subtitle`, footer `.doc-footer`) —
+  // those are generated from template settings and must not leak into the
+  // markdown source, where they would be duplicated on the next print.
   const serializePreview = useCallback(() => {
     const win = iframeWin.current;
     if (!win) return;
     const docEl = win.document.querySelector('.doc') as HTMLElement | null;
     if (!docEl) return;
-    const markdown = htmlToMarkdown(docEl.innerHTML);
+    // Build the serializable HTML: title heading + body, excluding subtitle
+    // and footer template chrome.
+    const titleEl = docEl.querySelector('.doc-title') as HTMLElement | null;
+    const bodyEl = docEl.querySelector('.doc .body') as HTMLElement | null;
+    const parts: string[] = [];
+    if (titleEl) parts.push(titleEl.outerHTML);
+    if (bodyEl) parts.push(bodyEl.innerHTML);
+    const markdown = htmlToMarkdown(parts.join('\n'));
     if (markdown === textRef.current) return;
     commitText(markdown, true);
   }, [commitText]);
@@ -269,11 +278,7 @@ export function PdfTool() {
         if (headMatch?.[1]?.trim()) body = headMatch[1];
       }
       body = stripClipboardFragmentMarkers(body);
-      body = body
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<meta[^>]*>/gi, '')
-        .replace(/<link[^>]*>/gi, '');
+      body = stripUnsafeHtmlElements(body);
       body = sanitizeHtmlStyles(body);
       const imgs = dataUrlImageChars(body);
       syncImageBytes();
@@ -462,7 +467,7 @@ export function PdfTool() {
       if (doc.readyState !== 'complete' && doc.readyState !== 'interactive') return;
       iframeWin.current = win;
       const body = doc.querySelector('.doc .body') as HTMLElement | null;
-      if (body && editable) body.contentEditable = 'true';
+      if (body) body.contentEditable = editable ? 'true' : 'false';
 
       const onInput = () => {
         if (!editable) return;
@@ -480,7 +485,7 @@ export function PdfTool() {
         const img = target?.closest('img');
         if (img && doc.body.contains(img)) {
           const rect = img.getBoundingClientRect();
-          setSelectedImage({ widthPx: Math.round(rect.width) });
+          setSelectedImage({ img: img as HTMLImageElement, widthPx: Math.round(rect.width) });
         } else {
           setSelectedImage(null);
         }
@@ -490,7 +495,7 @@ export function PdfTool() {
         const img = eventImage(win, e);
         if (!img) return;
         e.preventDefault();
-        setSelectedImage({ widthPx: Math.round(img.getBoundingClientRect().width) });
+        setSelectedImage({ img, widthPx: Math.round(img.getBoundingClientRect().width) });
         const cleanup = startImageResize(win, img, e.clientX);
         const onUp = () => {
           cleanup();
@@ -617,6 +622,14 @@ export function PdfTool() {
     }
     readersRef.current.clear();
     reservationsRef.current.clear();
+    // Cancel any pending preview serialization and mark the preview as not
+    // edited, so a stale debounced callback cannot serialize the old iframe
+    // content back into the document after the clear.
+    if (serializeTimer.current) {
+      clearTimeout(serializeTimer.current);
+      serializeTimer.current = null;
+    }
+    previewEditedRef.current = false;
     pushHistory(textRef.current, '');
     applyText('');
     setTitle(''); setSubtitle(''); setFooter('');
@@ -658,14 +671,20 @@ export function PdfTool() {
     mathTargetRef.current = null;
     if (!el) return;
     el.setAttribute('data-tex', nextTex);
-    // Serialize the updated DOM back to markdown and rebuild the preview from
-    // it (fromPreview=false) so the equation re-renders correctly in both the
-    // preview and any subsequent print.
+    // Serialize the updated DOM back to markdown (title heading + body, not
+    // template chrome) and rebuild the preview from it (fromPreview=false) so
+    // the equation re-renders correctly in both the preview and print, and
+    // the stripped title heading is preserved.
     const win = iframeWin.current;
     if (win) {
-      const body = win.document.querySelector('.doc .body') as HTMLElement | null;
-      if (body) {
-        const markdown = htmlToMarkdown(body.innerHTML);
+      const docEl = win.document.querySelector('.doc') as HTMLElement | null;
+      if (docEl) {
+        const titleEl = docEl.querySelector('.doc-title') as HTMLElement | null;
+        const bodyEl = docEl.querySelector('.doc .body') as HTMLElement | null;
+        const parts: string[] = [];
+        if (titleEl) parts.push(titleEl.outerHTML);
+        if (bodyEl) parts.push(bodyEl.innerHTML);
+        const markdown = htmlToMarkdown(parts.join('\n'));
         if (markdown !== textRef.current) {
           commitText(markdown);
         }
@@ -853,15 +872,15 @@ export function PdfTool() {
           ))}
           <TBtn label={tr('Bulleted list')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ul'))}><List className="w-3.5 h-3.5" /></TBtn>
           <TBtn label={tr('Numbered list')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ol'))}><ListOrdered className="w-3.5 h-3.5" /></TBtn>
-          <TBtn label={tr('Checklist')} onClick={() => withPreview((win, doc) => applyList(doc, win, 'ul'))}><ListChecks className="w-3.5 h-3.5" /></TBtn>
+          <TBtn label={tr('Checklist')} onClick={() => withPreview((win, doc) => applyChecklist(doc, win))}><ListChecks className="w-3.5 h-3.5" /></TBtn>
           <TBtn label={tr('Quote')} onClick={() => withPreview((win, doc) => applyBlockquote(doc, win, true))}><Quote className="w-3.5 h-3.5" /></TBtn>
           <TBtn label={tr('Code block')} onClick={() => runInsert((doc, win) => {
             const pre = doc.createElement('pre');
             const code = doc.createElement('code');
             code.textContent = 'code';
             pre.appendChild(code);
-            const blocks = selectedBlocksOf(win);
-            (blocks[blocks.length - 1] || doc.body).after(pre);
+            const anchor = caretBlock(win) || doc.body;
+            anchor.after(pre);
           })}><Code2 className="w-3.5 h-3.5" /></TBtn>
           <TBtn label={tr('Hyperlink')} onClick={runLink}><Link2 className="w-3.5 h-3.5" /></TBtn>
           <TBtn label={tr('Divider')} onClick={() => runInsert((doc, win) => insertHorizontalRule(doc, win))}>
@@ -1066,29 +1085,23 @@ export function PdfTool() {
                 max={1200}
                 value={selectedImage.widthPx}
                 onChange={e => {
+                  const img = selectedImage?.img;
                   const win = iframeWin.current;
-                  const doc = win?.document;
-                  const img = doc?.querySelector('img:focus, img[data-pdf-selected]') as HTMLImageElement | null
-                    || (() => {
-                      const sel = win?.getSelection();
-                      const node = sel?.anchorNode;
-                      const t = node?.nodeType === 1 ? (node as HTMLElement) : node?.parentElement;
-                      return (t?.closest('img') as HTMLImageElement) || null;
-                    })();
                   if (img && win) {
                     img.style.width = `${e.target.value}px`;
                     img.style.height = 'auto';
+                    setSelectedImage({ img, widthPx: Number(e.target.value) });
                   }
-                  setSelectedImage({ widthPx: Number(e.target.value) });
                 }}
                 className="flex-1"
                 aria-label={tr('Image width')}
               />
               <span className="tabular-nums w-12 text-right">{selectedImage.widthPx}px</span>
               <TBtn label={tr('Delete image')} onClick={() => {
+                const img = selectedImage?.img;
                 const win = iframeWin.current;
-                if (win) {
-                  deleteSelection(win.document, win);
+                if (img && win) {
+                  img.remove();
                   scheduleSerialize();
                 }
                 setSelectedImage(null);
@@ -1231,24 +1244,3 @@ const EDITOR_STYLES = `<style>
   .pdf-page-guides { display: none !important; }
 }
 </style>`;
-
-/** Selected blocks helper used by insert commands. */
-function selectedBlocksOf(win: Window): HTMLElement[] {
-  const sel = win.getSelection();
-  if (!sel || sel.rangeCount === 0) return [];
-  const blocks: HTMLElement[] = [];
-  for (let i = 0; i < sel.rangeCount; i++) {
-    const range = sel.getRangeAt(i);
-    let cur: Node | null = range.startContainer;
-    while (cur && cur.nodeType === 1) {
-      const el = cur as HTMLElement;
-      const tag = el.tagName.toLowerCase();
-      if (['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'td', 'th'].includes(tag)) {
-        blocks.push(el);
-        break;
-      }
-      cur = cur.parentNode;
-    }
-  }
-  return [...new Set(blocks)];
-}
