@@ -4,6 +4,7 @@
  */
 import {
   StudyFetchError,
+  classicCaptionText,
   cleanCaptionText,
   extractJsonArray,
   fetchTranscript,
@@ -336,4 +337,60 @@ Deno.test("cleanCaptionText decodes entities exactly once", () => {
 Deno.test("cleanCaptionText keeps real comparisons in the spoken text", () => {
   assertEquals(cleanCaptionText("if a < b and x<5 then y > 2"), "if a < b and x<5 then y > 2");
   assertEquals(cleanCaptionText("a &lt; b"), "a < b");
+});
+
+// ── Layered decoding per timedtext format (CodeQL #21/#23 follow-up) ────────
+
+Deno.test("classic timedtext decodes the XML layer, then the HTML caption layer, once each", () => {
+  // YouTube double-encodes apostrophes in the classic format.
+  assertEquals(classicCaptionText("I&amp;#39;m here"), "I'm here");
+  // Escaped caption markup must not leak into the transcript text.
+  assertEquals(classicCaptionText('&lt;font color=&quot;#E5E5E5&quot;&gt;hello&lt;/font&gt; there'), "hello there");
+  // A nested fragment hidden in the escaped layer is still removed completely.
+  assertEquals(classicCaptionText("&lt;scr&lt;b&gt;ipt&gt;x&lt;/scr&lt;/b&gt;ipt&gt;"), "x");
+  // Exactly one decode per layer: a captioner's literal "&lt;" survives as text.
+  assertEquals(classicCaptionText("a &amp;amp;lt; b"), "a &lt; b");
+  // Real comparisons survive both layers.
+  assertEquals(classicCaptionText("if a &amp;lt; b"), "if a < b");
+});
+
+Deno.test("parseTimedTextXml applies the right decoding to each format", () => {
+  const classic = parseTimedTextXml('<transcript><text start="0" dur="1">I&amp;#39;m &lt;i&gt;sure&lt;/i&gt;</text></transcript>');
+  assertEquals(classic[0].text, "I'm sure");
+  // srv3: real <s> spans are XML elements; the text is XML-escaped once.
+  const srv3 = parseTimedTextXml('<timedtext><body><p t="0" d="1000"><s>I&#39;m</s><s> here &amp;lt;3</s></p></body></timedtext>');
+  assertEquals(srv3[0].text, "I'm here &lt;3");
+  // json3 strings are already plain text: nothing is decoded or stripped.
+  const json3 = parseTimedTextXml(JSON.stringify({ events: [{ tStartMs: 0, dDurationMs: 1000, segs: [{ utf8: "Tom &amp; Jerry <3" }] }] }));
+  assertEquals(json3[0].text, "Tom &amp; Jerry <3");
+});
+
+// ── InnerTube failures are retryable, never "no captions" (Codex review) ────
+
+const NO_TRACKS_PAGE = `{"INNERTUBE_API_KEY":"AIzaKey123"} "playabilityStatus":{"status":"OK"} "videoDetails":{"title":"T","lengthSeconds":"10"}`;
+
+async function fetchError(fetchImpl: FetchLike, timeoutMs?: number): Promise<unknown> {
+  try { await fetchTranscript("dQw4w9WgXcQ", fetchImpl, timeoutMs ? { timeoutMs } : {}); } catch (e) { return e; }
+  return null;
+}
+
+Deno.test("an InnerTube HTTP failure is reported as a retryable network error", async () => {
+  const error = await fetchError(async (input) => new URL(input).pathname === "/watch" ? response(NO_TRACKS_PAGE) : response("busy", 503));
+  assert(error instanceof StudyFetchError, "should throw StudyFetchError");
+  assertEquals(error.code, "network");
+});
+
+Deno.test("an InnerTube network exception is reported as a network error", async () => {
+  const error = await fetchError(async (input) => {
+    if (new URL(input).pathname === "/watch") return response(NO_TRACKS_PAGE);
+    throw new TypeError("connection reset");
+  });
+  assert(error instanceof StudyFetchError, "should throw StudyFetchError");
+  assertEquals(error.code, "network");
+});
+
+Deno.test("an InnerTube answer with no tracks is still no_captions", async () => {
+  const error = await fetchError(async (input) => new URL(input).pathname === "/watch" ? response(NO_TRACKS_PAGE) : response(JSON.stringify({ captions: {} })));
+  assert(error instanceof StudyFetchError, "should throw StudyFetchError");
+  assertEquals(error.code, "no_captions");
 });

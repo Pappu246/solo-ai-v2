@@ -230,7 +230,10 @@ describe('StudyView', () => {
     await generate('https://vimeo.com/123');
     expect(screen.getByText('This does not look like a YouTube link.')).toBeInTheDocument();
     expect((await screen.findByTestId('study-error'))).toHaveAttribute('data-code', 'invalid_url');
-    expect(fetchMock).not.toHaveBeenCalled();
+    // No study request was sent; the only call is the capability probe (GET, no model spend) made on mount.
+    const methods = fetchMock.mock.calls.map(([, init]) => (init as RequestInit | undefined)?.method ?? 'GET');
+    expect(methods.filter((m) => m !== 'GET')).toEqual([]);
+    expect(methods.length).toBeLessThanOrEqual(1);
   });
 
   it('does not offer a retry for non-retryable errors (no model configured)', async () => {
@@ -270,5 +273,86 @@ describe('StudyView', () => {
     expect(md).toContain('# Photosynthesis guide');
     expect(md).toContain('[0:05](https://youtu.be/dQw4w9WgXcQ?t=5)');
     expect(md).toContain('$$\n6CO_2');
+  });
+
+  it('locks the form and history while a section is regenerating (no out-of-order results)', async () => {
+    let fail = true;
+    const gate: { release?: () => void } = {};
+    server.onChunk = (body) => {
+      const { index } = body.chunk as { index: number };
+      if (index === 1 && fail) return json(400, { code: 'invalid_request', error: 'bad part' });
+      return json(200, { notes: chunkNotes(index), index });
+    };
+    const fetchMock = installServer(server);
+    renderView();
+    await generate();
+    await screen.findByTestId('study-result');
+    // Hold the regeneration request open.
+    const original = server.onChunk;
+    server.onChunk = undefined;
+    const passthrough = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(init.body).includes('"action":"chunk"')) {
+        await new Promise<void>((r) => { gate.release = r; });
+        fail = false;
+        server.onChunk = original;
+      }
+      return passthrough(url, init);
+    });
+
+    fireEvent.click(screen.getByTestId('study-retry-missing'));
+    await waitFor(() => expect(gate.release).toBeDefined());
+    expect(screen.getByTestId('study-generate')).toBeDisabled();
+    expect(screen.getByTestId('study-url')).toBeDisabled();
+    expect(screen.getByTestId('study-language')).toBeDisabled();
+    for (const button of within(screen.getByTestId('study-history')).getAllByRole('button')) expect(button).toBeDisabled();
+
+    act(() => gate.release!());
+    await waitFor(() => expect(screen.getByTestId('study-coverage')).toHaveAttribute('data-status', 'complete'));
+    expect(screen.getByTestId('study-url')).not.toBeDisabled();
+  });
+
+  it('labels an environment on the legacy study service and never calls its results complete', async () => {
+    const pack = {
+      title: 'Old service pack', summary: 'Summary',
+      notes: [{ heading: 'Intro', body: 'Body', timestamp: 0 }],
+      quiz: [{ question: 'Q?', options: ['a', 'b', 'c', 'd'], answerIndex: 9, explanation: 'x' }, { question: 'Valid?', options: ['a', 'b', 'c', 'd'], answerIndex: 1, explanation: 'y' }],
+      flashcards: [{ front: 'F', back: 'B' }],
+    };
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      // The deployed v1 function answers GET with { ok: true } and POST with { pack, videoId } (no coverage).
+      if (!init || init.method === 'GET') return json(200, { ok: true });
+      server.bodies.push(JSON.parse(String(init.body)) as Body);
+      return json(200, { pack, videoId: 'dQw4w9WgXcQ' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    renderView();
+    expect(await screen.findByTestId('study-legacy-backend')).toHaveTextContent('older study service');
+    expect(screen.queryByText(/reads the whole transcript/)).not.toBeInTheDocument();
+
+    await generate();
+    await screen.findByTestId('study-result');
+    const coverage = screen.getByTestId('study-coverage');
+    expect(coverage).toHaveAttribute('data-status', 'unverified');
+    expect(coverage).toHaveTextContent('Coverage not verified');
+    expect(document.body).not.toHaveTextContent('Complete coverage');
+    expect(await screen.findByText('Study notes ready — coverage could not be verified')).toBeInTheDocument();
+    expect(within(screen.getByTestId('study-history')).getByText('Unverified')).toBeInTheDocument();
+    expect(within(screen.getByTestId('study-history')).queryByText('Complete')).not.toBeInTheDocument();
+    // Legacy single call: exactly one POST, the old request shape, never retried; no section regeneration offered.
+    expect(server.bodies).toEqual([{ url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', language: 'English' }]);
+    expect(screen.queryByTestId('study-retry-missing')).not.toBeInTheDocument();
+    // The invalid answer index was dropped, not defaulted to option A.
+    fireEvent.click(screen.getByTestId('study-tab-quiz'));
+    expect(screen.getAllByTestId('study-quiz-question')).toHaveLength(1);
+  });
+
+  it('shows no legacy label when the updated service is deployed', async () => {
+    installServer(server);
+    renderView();
+    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalled());
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByTestId('study-legacy-backend')).not.toBeInTheDocument();
+    expect(screen.getByText(/reads the whole transcript/)).toBeInTheDocument();
   });
 });

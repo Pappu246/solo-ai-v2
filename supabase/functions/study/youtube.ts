@@ -224,7 +224,19 @@ export async function fetchCaptionTracks(videoId: string, fetchImpl: FetchLike, 
   return info.tracks;
 }
 
-/** Alternate caption track list from the InnerTube player endpoint (Android client). */
+/** The InnerTube lookup failed (HTTP error, timeout, bad body): caption availability is unknown. */
+export class InnertubeUnavailable extends Error {
+  constructor(detail: string) {
+    super(`InnerTube lookup failed: ${detail}`);
+    this.name = 'InnertubeUnavailable';
+  }
+}
+
+/**
+ * Alternate caption track list from the InnerTube player endpoint (Android
+ * client). Resolves to the listed tracks (possibly none); throws
+ * `InnertubeUnavailable` when the lookup itself fails.
+ */
 export async function fetchInnertubeTracks(
   videoId: string,
   innertubeKey: string,
@@ -239,13 +251,14 @@ export async function fetchInnertubeTracks(
       body: JSON.stringify({ context: { client: { clientName: 'ANDROID', clientVersion: '20.10.38' } }, videoId }),
       signal: t.signal,
     });
-    if (!res.ok) return [];
-    const data = await res.json() as Record<string, unknown>;
+    if (!res.ok) throw new InnertubeUnavailable(`status ${res.status}`);
+    const data = await res.json().catch(() => { throw new InnertubeUnavailable('invalid json'); }) as Record<string, unknown>;
     const captions = (data?.captions as Record<string, unknown> | undefined)?.playerCaptionsTracklistRenderer as Record<string, unknown> | undefined;
     const tracks = Array.isArray(captions?.captionTracks) ? captions!.captionTracks as CaptionTrack[] : [];
     return tracks.filter((tr) => tr && typeof tr.baseUrl === 'string');
-  } catch {
-    return [];
+  } catch (error) {
+    // A failed lookup says nothing about whether captions exist: never turn it into "no captions".
+    throw error instanceof InnertubeUnavailable ? error : new InnertubeUnavailable(isTimeout(error) ? 'timeout' : 'network');
   } finally {
     t.done();
   }
@@ -319,6 +332,23 @@ export function cleanCaptionText(text: string): string {
 }
 
 /**
+ * Classic timedtext (`<text start dur>`) carries an HTML caption string inside
+ * XML: the XML layer is decoded first (`I&amp;#39;m` → `I&#39;m`,
+ * `&lt;font&gt;` → `<font>`), then the HTML layer is cleaned like any caption
+ * (tags stripped until stable, entities decoded once). Each layer is decoded
+ * exactly once, so a literal `&amp;lt;` typed by the captioner stays `&lt;`.
+ * Same layering as youtube-transcript-api (XML parse → html.unescape → strip).
+ */
+export function classicCaptionText(xmlText: string): string {
+  return cleanCaptionText(decodeEntities(stripTags(xmlText)));
+}
+
+/** json3 `utf8` strings are already plain text: no entity decoding, whitespace only. */
+export function plainCaptionText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
  * Parse YouTube timedtext into timestamped segments. Supports the classic
  * format (`<text start dur>` seconds), srv3 (`<p t d>` milliseconds, with
  * `<s>` word spans) and json3 (`{"events":[...]}`).
@@ -330,7 +360,7 @@ export function parseTimedTextXml(body: string): TranscriptSegment[] {
     try {
       const data = JSON.parse(trimmed) as { events?: { tStartMs?: number; dDurationMs?: number; segs?: { utf8?: string }[] }[] };
       for (const ev of data.events ?? []) {
-        const text = cleanCaptionText((ev.segs ?? []).map((s) => s.utf8 ?? '').join(''));
+        const text = plainCaptionText((ev.segs ?? []).map((s) => s.utf8 ?? '').join(''));
         if (text && Number.isFinite(ev.tStartMs)) {
           segments.push({ start: (ev.tStartMs as number) / 1000, duration: Number(ev.dDurationMs ?? 0) / 1000 || 0, text });
         }
@@ -343,7 +373,7 @@ export function parseTimedTextXml(body: string): TranscriptSegment[] {
   while ((match = classic.exec(body)) !== null) {
     const start = Number(match[1]);
     const duration = match[2] !== undefined ? Number(match[2]) : 0;
-    const text = cleanCaptionText(match[3]);
+    const text = classicCaptionText(match[3]);
     if (Number.isFinite(start) && text) {
       segments.push({ start, duration: Number.isFinite(duration) ? duration : 0, text });
     }
@@ -408,7 +438,12 @@ export async function fetchTranscript(
   let triedInnertube = false;
   if (!candidates.length && info.innertubeKey) {
     triedInnertube = true;
-    candidates = rankTracks(await fetchInnertubeTracks(videoId, info.innertubeKey, fetchImpl), preferred);
+    try {
+      candidates = rankTracks(await fetchInnertubeTracks(videoId, info.innertubeKey, fetchImpl), preferred);
+    } catch {
+      // The page listed no tracks but the fallback could not be checked: retryable, not "no captions".
+      throw new StudyFetchError({ code: 'network', message: 'Could not check this video for captions right now.' });
+    }
   }
   if (!candidates.length) {
     throw new StudyFetchError({
@@ -443,7 +478,13 @@ export async function fetchTranscript(
   const first = await attempt(candidates);
   if (first) return first;
   if (!triedInnertube && info.innertubeKey) {
-    const alt = await attempt(rankTracks(await fetchInnertubeTracks(videoId, info.innertubeKey, fetchImpl), preferred));
+    let altTracks: CaptionTrack[] = [];
+    try {
+      altTracks = await fetchInnertubeTracks(videoId, info.innertubeKey, fetchImpl);
+    } catch (error) {
+      lastError = error;
+    }
+    const alt = await attempt(rankTracks(altTracks, preferred));
     if (alt) return alt;
   }
   if (isTimeout(lastError)) {

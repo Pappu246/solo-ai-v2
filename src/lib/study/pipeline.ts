@@ -79,18 +79,38 @@ function isAbort(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError';
 }
 
+/** Waits for a reopened per-minute window that one request may make before giving up. */
+export const MAX_RATE_LIMIT_WAITS = 6;
+const RATE_LIMIT_DEFAULT_WAIT_MS = 20_000;
+
+/**
+ * Retry transient failures with backoff. `rate_limited` is pacing, not failure:
+ * the request waits for the window the server names (`retry_after`) and does not
+ * use up its normal retries, so a long video's many parts slow down instead of
+ * being marked missing. Waits are bounded and cancellable.
+ */
 async function withRetry<T>(
   fn: () => Promise<T>,
-  { retries, backoffMs, sleep, signal }: { retries: number; backoffMs: number; sleep: NonNullable<RunOptions['sleep']>; signal?: AbortSignal },
+  { retries, backoffMs, sleep, signal, rateLimitWaits = MAX_RATE_LIMIT_WAITS }: {
+    retries: number; backoffMs: number; sleep: NonNullable<RunOptions['sleep']>; signal?: AbortSignal; rateLimitWaits?: number;
+  },
 ): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
+  let attempt = 0;
+  let waits = 0;
+  for (;;) {
     try {
       return await fn();
     } catch (error) {
       if (isAbort(error) || signal?.aborted) throw error;
-      if (attempt >= retries || !isRetryable(error)) throw error;
       const hinted = error instanceof StudyError ? error.retryAfterMs : null;
+      if (error instanceof StudyError && error.code === 'rate_limited' && waits < rateLimitWaits) {
+        waits++;
+        await sleep(Math.min(60_000, Math.max(1_000, hinted ?? RATE_LIMIT_DEFAULT_WAIT_MS)), signal);
+        continue;
+      }
+      if (attempt >= retries || !isRetryable(error)) throw error;
       await sleep(hinted ?? backoffMs * 2 ** attempt, signal);
+      attempt++;
     }
   }
 }
@@ -213,7 +233,7 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
   emit({ phase: 'transcript', totalChunks: 0, doneChunks: 0, failedChunks: 0, chunks: [] });
   const protocol = await api.protocol();
 
-  if (protocol < 2) {
+  if (protocol === 1) {
     if (options.manual) throw new StudyError(translate('Transcript import needs the updated study service, which is not deployed yet. Please use a YouTube link for now.'), 501, 'unsupported', { retryable: false });
     if (!options.url) throw new StudyError(translate('Paste a valid YouTube link or video id.'), 400, 'invalid_url');
     // Legacy POST spends model tokens — never retried automatically.
@@ -225,7 +245,9 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
   try {
     transcript = await withRetry(
       () => api.transcript({ url: options.url, manual: options.manual, language }, signal),
-      { retries: 2, backoffMs, sleep, signal },
+      // Unconfirmed service: a legacy server would answer this with a full (paid) generation,
+      // so it is never repeated automatically.
+      { retries: protocol === 2 ? 2 : 0, rateLimitWaits: protocol === 2 ? MAX_RATE_LIMIT_WAITS : 0, backoffMs, sleep, signal },
     );
   } catch (error) {
     // A protocol-1 server ignores `action` and rejects a manual import as a bad URL.
@@ -235,6 +257,9 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
     throw error;
   }
   if (transcript.kind === 'legacy') {
+    // A legacy server ignores the imported text and studies the video's own captions instead:
+    // never present those notes as notes of the transcript the user imported.
+    if (options.manual) throw new StudyError(translate('Transcript import needs the updated study service, which is not deployed yet. Please use a YouTube link for now.'), 501, 'unsupported', { retryable: false });
     return entryFromLegacy(transcript.videoId, transcript.pack, language, transcript.coverage, options.url);
   }
   const plan = transcript.plan;
@@ -244,6 +269,7 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
 
   const states: ChunkState[] = plan.chunks.map((c) => ({
     index: c.index, start: c.start, end: c.end, segments: c.segments, contextLines: c.contextLines, status: 'pending',
+    fingerprint: hashText(c.text),
   }));
   const emitChunks = () => emit(progressOf('chunks', states, plan));
   emitChunks();
@@ -291,6 +317,19 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
   };
 }
 
+/**
+ * True when a re-fetched plan is the transcript the stored notes were made from:
+ * same parts, same boundaries and segment counts, and (when recorded) the same text.
+ */
+export function sameTranscript(stored: ChunkState[], fresh: TranscriptPlan['chunks']): boolean {
+  if (stored.length !== fresh.length) return false;
+  return stored.every((s, i) => {
+    const f = fresh[i];
+    if (f.index !== s.index || f.start !== s.start || f.end !== s.end || f.segments !== s.segments) return false;
+    return s.fingerprint === undefined || s.fingerprint === hashText(f.text);
+  });
+}
+
 /** Rebuild coverage from a stored entry after some chunks were re-run. */
 export function recomputeCoverage(previous: StudyCoverage, chunks: ChunkState[]): StudyCoverage {
   return computeCoverage({
@@ -328,11 +367,13 @@ export async function regenerateChunks(options: RegenerateOptions): Promise<Stud
 
   let texts = entry.chunkTexts;
   if (!texts || texts.length !== entry.chunks.length) {
-    if (!entry.input.url) {
+    // Only YouTube captions can be fetched again. An imported transcript (even one linked to a
+    // video for timestamp links) must never be swapped for the video's captions.
+    if (entry.coverage.source !== 'youtube' || !entry.input.url) {
       throw new StudyError(translate('The imported transcript is no longer stored. Import it again to regenerate.'), 400, 'unsupported', { retryable: false });
     }
     const res = await withRetry(() => api.transcript({ url: entry.input.url, language }, signal), { retries: 2, backoffMs: options.backoffMs ?? 2000, sleep, signal });
-    if (res.kind !== 'plan' || res.plan.chunks.length !== entry.chunks.length) {
+    if (res.kind !== 'plan' || !sameTranscript(entry.chunks, res.plan.chunks)) {
       throw new StudyError(translate('The transcript changed since these notes were made. Generate them again.'), 409, 'transcript_changed', { retryable: false });
     }
     texts = res.plan.chunks.map((c) => c.text);

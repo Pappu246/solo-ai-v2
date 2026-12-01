@@ -124,6 +124,23 @@ Deno.test("per-minute usage burst maps to rate_limited", async () => {
   assertEquals(res.body.code, "rate_limited");
 });
 
+Deno.test("rate_limited responses tell the client when the window reopens (body + header)", async () => {
+  for (const h of [harness({ rateOk: false }), harness({ usageDecision: { allowed: false, reason: "minute" } })]) {
+    const res = await call(h, post({ action: "chunk", chunk: { index: 0, total: 1, start: 0, end: 4, text: "[0:00] hi" } }));
+    assertEquals(res.status, 429);
+    assertEquals(res.body.code, "rate_limited");
+    assertEquals(res.body.retryable, true);
+    assert(Number.isInteger(res.body.retry_after) && res.body.retry_after >= 1 && res.body.retry_after <= 61, `retry_after ${res.body.retry_after}`);
+    assertEquals(res.headers.get("Retry-After"), String(res.body.retry_after));
+  }
+});
+
+Deno.test("usage_limit is explicitly not retryable", async () => {
+  const res = await call(harness({ usageDecision: { allowed: false, reason: "tokens" } }), post({ action: "chunk", chunk: { index: 0, total: 1, start: 0, end: 4, text: "[0:00] hi" } }));
+  assertEquals(res.body.code, "usage_limit");
+  assertEquals(res.body.retryable, false);
+});
+
 Deno.test("transcript retrieval does not consume the model usage budget", async () => {
   const h = harness({ usageDecision: { allowed: false, reason: "day" } });
   const res = await call(h, post({ action: "transcript", url: "https://youtu.be/dQw4w9WgXcQ" }));

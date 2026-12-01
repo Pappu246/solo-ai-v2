@@ -6,7 +6,7 @@ vi.mock('../supabase', () => ({
   supabase: { auth: { getSession: vi.fn(async () => ({ data: { session: { access_token: 'jwt' } } })) } },
 }));
 
-import { regenerateChunks, runStudy, type StudyApi } from './pipeline';
+import { MAX_RATE_LIMIT_WAITS, regenerateChunks, runStudy, sameTranscript, type StudyApi } from './pipeline';
 import { StudyError } from './study';
 import type { ChunkNotes, StudyProgress, TranscriptPlan } from './types';
 
@@ -216,6 +216,69 @@ describe('runStudy', () => {
   });
 });
 
+describe('runStudy — rate limits and unconfirmed services', () => {
+  const rateLimited = (retryAfterMs: number | null = 7000) => new StudyError('slow down', 429, 'rate_limited', { retryable: true, retryAfterMs });
+
+  it('waits out a rate limit for the server-named time without using up the part\'s retries', async () => {
+    let calls = 0;
+    const a = api({
+      transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: plan(1) })),
+      chunk: vi.fn(async (req) => { calls++; if (calls <= 3) throw rateLimited(); return chunkNotes(req.chunk.index); }),
+    });
+    const sleep = vi.fn(async () => {});
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, chunkRetries: 0, backoffMs: 0, sleep });
+    expect(entry.coverage.status).toBe('complete');
+    expect(a.chunk).toHaveBeenCalledTimes(4);
+    expect(sleep.mock.calls.map((c) => (c as unknown[])[0])).toEqual([7000, 7000, 7000]);
+  });
+
+  it('gives up after a bounded number of rate-limit waits and reports the part as missing', async () => {
+    const a = api({
+      transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: plan(2) })),
+      chunk: vi.fn(async (req) => { if (req.chunk.index === 1) throw rateLimited(null); return chunkNotes(req.chunk.index); }),
+    });
+    const sleep = vi.fn(async () => {});
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, chunkRetries: 0, backoffMs: 0, sleep });
+    expect(entry.coverage.status).toBe('partial');
+    expect(entry.coverage.failedChunks.map((f) => f.index)).toEqual([1]);
+    const calls = (a.chunk as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0].chunk.index === 1);
+    expect(calls).toHaveLength(MAX_RATE_LIMIT_WAITS + 1);
+    // Without a hint it waits a default interval, clamped to at most one minute.
+    for (const [ms] of sleep.mock.calls as unknown as [number][]) expect(ms).toBeLessThanOrEqual(60_000);
+  });
+
+  it('never repeats the transcript call when the service could not be confirmed (a legacy server would bill a full generation)', async () => {
+    const a = api({ protocol: async () => 0, transcript: vi.fn(async () => { throw new StudyError('busy', 503, 'model_busy'); }) });
+    const err = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, ...fast }).catch((e) => e);
+    expect(err.code).toBe('model_busy');
+    expect(a.transcript).toHaveBeenCalledTimes(1);
+    expect(a.legacy).not.toHaveBeenCalled();
+  });
+
+  it('still uses the chunked pipeline when the probe was inconclusive but the server answers with a plan', async () => {
+    const a = api({ protocol: async () => 0 });
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, ...fast });
+    expect(entry.coverage.status).toBe('complete');
+    expect(a.chunk).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses a legacy answer to an imported transcript instead of showing notes of the video captions', async () => {
+    const pack = { title: 'From captions', summary: 's', notes: [{ heading: 'H', body: 'B', timestamp: 0 }], quiz: [], flashcards: [] };
+    const a = api({ protocol: async () => 0, transcript: vi.fn(async () => ({ kind: 'legacy' as const, videoId: 'dQw4w9WgXcQ', pack, coverage: null })) });
+    const err = await runStudy({ url: 'https://youtu.be/dQw4w9WgXcQ', manual: { text: '0:00 my own transcript' }, language: 'English', api: a, ...fast }).catch((e) => e);
+    expect(err).toBeInstanceOf(StudyError);
+    expect(err.code).toBe('unsupported');
+  });
+
+  it('labels a legacy answer to a link as unverified, never complete', async () => {
+    const pack = { title: 'T', summary: 's', notes: [{ heading: 'H', body: 'B', timestamp: 0 }], quiz: [], flashcards: [] };
+    const a = api({ protocol: async () => 0, transcript: vi.fn(async () => ({ kind: 'legacy' as const, videoId: 'dQw4w9WgXcQ', pack, coverage: null })) });
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: a, ...fast });
+    expect(entry.coverage.status).toBe('unverified');
+    expect(entry.coverage.source).toBe('legacy');
+  });
+});
+
 describe('regenerateChunks', () => {
   it('re-runs only the requested part and keeps other sections', async () => {
     const a = api();
@@ -250,5 +313,43 @@ describe('regenerateChunks', () => {
     const a = api();
     await regenerateChunks({ entry: { ...entry, chunkTexts: undefined }, chunkIndexes: [0], api: a, ...fast });
     expect(a.transcript).toHaveBeenCalledTimes(1);
+  });
+
+  it('never re-fetches YouTube captions for an imported transcript linked to a video', async () => {
+    const a = api({ transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: plan(3, { source: 'import' }) })) });
+    const imported = await runStudy({ url: 'https://youtu.be/dQw4w9WgXcQ', manual: { text: 'my transcript' }, language: 'English', api: a, ...fast });
+    expect(imported.coverage.source).toBe('import');
+    const regen = api();
+    const err = await regenerateChunks({ entry: { ...imported, chunkTexts: undefined }, chunkIndexes: [0], api: regen, ...fast }).catch((e) => e);
+    expect(err.code).toBe('unsupported');
+    expect(regen.transcript).not.toHaveBeenCalled();
+    expect(regen.chunk).not.toHaveBeenCalled();
+  });
+
+  it('rejects a re-fetched transcript whose text changed even if the part count is the same', async () => {
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), ...fast });
+    const changed = plan(3);
+    changed.chunks[2] = { ...changed.chunks[2], text: '[20:00] edited captions' };
+    const regen = api({ transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: changed })) });
+    const err = await regenerateChunks({ entry: { ...entry, chunkTexts: undefined }, chunkIndexes: [0], api: regen, ...fast }).catch((e) => e);
+    expect(err.code).toBe('transcript_changed');
+    expect(regen.chunk).not.toHaveBeenCalled();
+  });
+
+  it('rejects changed chunk boundaries for entries stored without fingerprints', async () => {
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), ...fast });
+    const old = { ...entry, chunkTexts: undefined, chunks: entry.chunks.map((c) => { const copy = { ...c }; delete copy.fingerprint; return copy; }) };
+    const shifted = plan(3);
+    shifted.chunks[1] = { ...shifted.chunks[1], start: 590 };
+    expect(sameTranscript(old.chunks, shifted.chunks)).toBe(false);
+    expect(sameTranscript(old.chunks, plan(3).chunks)).toBe(true);
+    const err = await regenerateChunks({ entry: old, chunkIndexes: [1], api: api({ transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: shifted })) }), ...fast }).catch((e) => e);
+    expect(err.code).toBe('transcript_changed');
+  });
+
+  it('records a fingerprint of the exact text of every part', async () => {
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), ...fast });
+    expect(entry.chunks.every((c) => typeof c.fingerprint === 'string' && c.fingerprint.length > 0)).toBe(true);
+    expect(sameTranscript(entry.chunks, plan(3).chunks)).toBe(true);
   });
 });

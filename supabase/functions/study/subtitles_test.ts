@@ -90,3 +90,25 @@ Deno.test("subtitle text is cleaned safely: nested tags, single-pass entities, m
   assertEquals(parsed.segments.length, 1);
   assertEquals(parsed.segments[0].text, "bad &lt;tag&gt; if a < b");
 });
+
+Deno.test("parses YouTube SubViewer (.sbv) cues with their timestamps (Codex review)", () => {
+  const sbv = `0:00:00.599,0:00:04.160
+>> ALICE: Hi, my name is <i>Alice</i>
+
+0:01:02.000,0:01:05.500
+Second cue
+on two lines
+`;
+  const parsed = parseSubtitles(sbv, "talk.sbv");
+  assertEquals(parsed.format, "sbv");
+  assert(parsed.timed);
+  assertEquals(parsed.segments.length, 2);
+  assertEquals(parsed.segments[0].start, 0.599);
+  assert(Math.abs(parsed.segments[0].duration - 3.561) < 1e-9, `duration ${parsed.segments[0].duration}`);
+  assertEquals(parsed.segments[0].text, ">> ALICE: Hi, my name is Alice");
+  assertEquals(parsed.segments[1], { start: 62, duration: 3.5, text: "Second cue on two lines" });
+  // Timecodes never leak into the transcript text.
+  assert(!parsed.segments.some((s) => /\d:\d{2}:\d{2}\.\d/.test(s.text)), "timecode leaked into text");
+  // Detected from content even without the extension.
+  assertEquals(parseSubtitles(sbv).format, "sbv");
+});

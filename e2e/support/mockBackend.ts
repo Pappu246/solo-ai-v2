@@ -88,6 +88,11 @@ export interface StudyMockOptions {
   failChunksOnce?: number[];
   /** Delay per chunk call in ms (to make progress observable). */
   chunkDelayMs?: number;
+  /**
+   * Behave like the deployed v1 function (PR #157): GET → `{ ok: true }` (no protocol),
+   * every POST → one single-call `{ pack, videoId }` with no coverage, whatever `action` says.
+   */
+  legacy?: boolean;
 }
 
 function b64url(input: string): string {
@@ -469,6 +474,8 @@ export class MockBackend {
   // ── Study (protocol 2) ─────────────────────────────────────────────────────
 
   private studyFailed = new Set<number>();
+  /** Bodies the legacy (v1) study mock received. */
+  readonly studyLegacyPosts: Record<string, unknown>[] = [];
 
   private async studyHandle(route: MockRoute, method: string, json: (s: number, b: unknown) => Promise<void>) {
     const request = route.request();
@@ -476,6 +483,24 @@ export class MockBackend {
     // The Functions gateway rejects calls without the project's publishable key.
     if (!request.headers()['apikey']) return json(401, { msg: 'No API key found in request', code: 'unauthorized' });
     if (!this.userFrom(request)) return json(401, { error: 'Unauthorized', code: 'unauthorized', request_id: 'e2e' });
+    if (opts.legacy) {
+      if (method === 'GET') return json(200, { ok: true });
+      const legacyBody = JSON.parse(request.postData() || '{}');
+      this.studyLegacyPosts.push(legacyBody);
+      if (!/dQw4w9WgXcQ/.test(String(legacyBody.url ?? ''))) return json(400, { error: 'Please paste a valid YouTube link or video id.', code: 'invalid_url', request_id: 'e2e' });
+      return json(200, {
+        videoId: 'dQw4w9WgXcQ',
+        pack: {
+          title: 'Thermodynamics (single call)', summary: 'Overview from the old service.',
+          notes: [{ heading: 'First law', body: 'Energy is conserved.', timestamp: 30 }, { heading: 'Entropy', body: 'Disorder increases.', timestamp: 620 }],
+          quiz: [
+            { question: 'What does the first law conserve?', options: ['Energy', 'Mass', 'Charge', 'Momentum'], answerIndex: 0, explanation: 'Energy.', timestamp: 30 },
+            { question: 'Broken question', options: ['a', 'b', 'c', 'd'], answerIndex: 7, explanation: 'invalid index' },
+          ],
+          flashcards: [{ front: 'First law', back: 'Energy is conserved', timestamp: 30 }],
+        },
+      });
+    }
     if (method === 'GET') return json(200, { ok: true, service: 'study', protocol: 2, limits: { maxChunks: 40, maxChunkText: 26000, maxImportChars: 1000000 } });
     const body = JSON.parse(request.postData() || '{}');
     const parts = opts.chunks ?? 3;

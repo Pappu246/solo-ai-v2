@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BookOpen, Brain, Copy, ExternalLink, FileText, FileUp, HelpCircle, History, PlayCircle,
+  AlertTriangle, BookOpen, Brain, Copy, ExternalLink, FileText, FileUp, HelpCircle, History, PlayCircle,
   RefreshCw, RotateCcw, Search, Sparkles, Trash2, Upload, ClipboardPaste,
 } from 'lucide-react';
 import { Button, useToast } from '../ui';
@@ -9,7 +9,7 @@ import { useLanguage, useT } from '../../lib/i18n';
 import { copyRich } from '../../lib/clipboard';
 import {
   describeLink, findStudyEntry, forgetStudyEntry, hashText, loadStudyCache, parseVideoId,
-  rememberStudyEntry, StudyError, studyCacheKey, watchUrl,
+  rememberStudyEntry, StudyError, studyCacheKey, studyProtocol, watchUrl, type StudyProtocol,
 } from '../../lib/study/study';
 import { regenerateChunks, runStudy } from '../../lib/study/pipeline';
 import { normalizeText } from '../../lib/study/merge';
@@ -71,6 +71,8 @@ export function StudyView() {
   const [answered, setAnswered] = useState<Record<number, number>>({});
   const [query, setQuery] = useState('');
   const [regenerating, setRegenerating] = useState<string | null>(null);
+  /** Which study service this environment runs (0 = not known yet). */
+  const [backend, setBackend] = useState<StudyProtocol>(0);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -79,8 +81,17 @@ export function StudyView() {
   // Notes language follows the app language whenever the app language changes.
   useEffect(() => { setNotesLanguage(appLanguage === 'hi' ? 'Hindi' : 'English'); }, [appLanguage]);
   useEffect(() => () => abortRef.current?.abort(), []);
+  // Detect the deployed service up front so an environment on the legacy backend says so before any run.
+  useEffect(() => {
+    let active = true;
+    studyProtocol().then((p) => { if (active && p) setBackend(p); }).catch(() => {});
+    return () => { active = false; };
+  }, []);
 
   const busy = progress !== null;
+  /** Any operation in flight (a run or a regeneration): inputs and history are locked so results cannot land out of order. */
+  const locked = busy || regenerating !== null;
+  const legacyBackend = backend === 1;
   const linkKind = useMemo(() => describeLink(linkInput), [linkInput]);
 
   const show = useCallback((next: StudyEntry, cached: boolean) => {
@@ -92,7 +103,7 @@ export function StudyView() {
   }, []);
 
   const generate = async (opts: { force?: boolean; url?: string; language?: NotesLanguage; mode?: Mode } = {}) => {
-    if (busy) return;
+    if (locked) return;
     const manual = (opts.mode ?? mode) === 'manual';
     const url = opts.url ?? linkInput;
     const notesLanguage = opts.language ?? notesLanguageState;
@@ -129,8 +140,13 @@ export function StudyView() {
       });
       setHistory(rememberStudyEntry(result));
       show(result, false);
+      if (result.coverage.source === 'legacy') setBackend(1);
       toast({
-        title: result.coverage.status === 'complete' ? tr('Study notes ready — full transcript covered') : tr('Study notes ready — some parts are missing'),
+        title: result.coverage.status === 'complete'
+          ? tr('Study notes ready — full transcript covered')
+          : result.coverage.status === 'unverified'
+            ? tr('Study notes ready — coverage could not be verified')
+            : tr('Study notes ready — some parts are missing'),
         tone: result.coverage.status === 'complete' ? 'success' : 'info',
       });
     } catch (e) {
@@ -146,14 +162,15 @@ export function StudyView() {
   };
 
   const regenerate = async (chunkIndexes: number[], label: string) => {
-    if (!entry || busy || regenerating) return;
+    if (!entry || locked) return;
     const controller = new AbortController();
     abortRef.current = controller;
     setRegenerating(label);
     try {
       const next = await regenerateChunks({ entry, chunkIndexes, signal: controller.signal });
       setHistory(rememberStudyEntry(next));
-      setEntry(next);
+      // Only replace what is on screen if it is still the entry that was regenerated.
+      setEntry((current) => (current && current.key === entry.key && current.createdAt === entry.createdAt ? next : current));
       toast({ title: label === 'missing' ? tr('Missing parts processed') : tr('Section regenerated'), tone: 'success' });
     } catch (e) {
       if (!controller.signal.aborted) toast({ title: toErrorState(e, tr).message, tone: 'error' });
@@ -219,8 +236,17 @@ export function StudyView() {
           <h1 className="text-base font-semibold">{tr('Study')}</h1>
         </div>
         <p className="text-xs text-fg-subtle mt-1">
-          {tr('Paste a YouTube link — Solo reads the whole transcript and builds notes, a quiz and flashcards with timestamps.')}
+          {legacyBackend
+            ? tr('Paste a YouTube link — Solo builds notes, a quiz and flashcards with timestamps.')
+            : tr('Paste a YouTube link — Solo reads the whole transcript and builds notes, a quiz and flashcards with timestamps.')}
         </p>
+        {legacyBackend && (
+          <p role="note" data-testid="study-legacy-backend"
+            className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-900 dark:text-amber-100">
+            <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            <span>{tr('This environment runs the older study service. Notes come from a single request that may read only part of the transcript, so coverage is shown as not verified. Transcript import and section regeneration need the updated service.')}</span>
+          </p>
+        )}
       </div>
 
       <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
@@ -228,7 +254,7 @@ export function StudyView() {
         <form onSubmit={(e) => { e.preventDefault(); void generate(); }} className="rounded-lg border border-border bg-surface p-4 space-y-3" data-testid="study-form">
           <div className="flex flex-wrap items-center gap-1 rounded-md bg-surface-2 p-0.5 w-fit" role="tablist">
             {(['link', 'manual'] as Mode[]).map((m) => (
-              <button key={m} type="button" role="tab" aria-selected={mode === m} onClick={() => setMode(m)} disabled={busy}
+              <button key={m} type="button" role="tab" aria-selected={mode === m} onClick={() => setMode(m)} disabled={locked}
                 className={cn('inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium', mode === m ? 'bg-surface text-fg shadow-sm' : 'text-fg-muted hover:text-fg')}>
                 {m === 'link' ? <PlayCircle className="w-3.5 h-3.5" /> : <ClipboardPaste className="w-3.5 h-3.5" />}
                 {m === 'link' ? tr('YouTube link') : tr('Paste transcript / subtitles')}
@@ -239,7 +265,7 @@ export function StudyView() {
           {mode === 'link' ? (
             <label className="block">
               <span className="sr-only">{tr('YouTube link')}</span>
-              <input ref={inputRef} value={linkInput} onChange={(e) => setUrl(e.target.value)} disabled={busy} data-testid="study-url"
+              <input ref={inputRef} value={linkInput} onChange={(e) => setUrl(e.target.value)} disabled={locked} data-testid="study-url"
                 placeholder={tr('https://youtube.com/watch?v=… , youtu.be/… , /shorts/… or a video id')}
                 className="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent/40" />
               {linkInput.trim() && (
@@ -251,32 +277,32 @@ export function StudyView() {
           ) : (
             <div className="space-y-2" data-testid="study-manual">
               <p className="text-xs text-fg-subtle">{tr('Use this when a video has no captions: paste its transcript or upload a subtitle file (.srt, .vtt or .txt). Timestamps in the file are kept.')}</p>
-              <textarea value={manualText} onChange={(e) => { setManualText(e.target.value); setManualName(undefined); }} disabled={busy} rows={6} data-testid="study-manual-text"
+              <textarea value={manualText} onChange={(e) => { setManualText(e.target.value); setManualName(undefined); }} disabled={locked} rows={6} data-testid="study-manual-text"
                 placeholder={tr('Paste the transcript here…')}
                 className="w-full rounded-md border border-border bg-canvas px-2.5 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-accent/40" />
               <div className="flex flex-wrap items-center gap-2">
                 <input ref={fileRef} type="file" accept={SUBTITLE_ACCEPT} className="hidden" data-testid="study-manual-file"
                   onChange={(e) => { void onFile(e.target.files?.[0]); e.target.value = ''; }} />
-                <Button type="button" size="sm" variant="ghost" onClick={() => fileRef.current?.click()} disabled={busy} leftIcon={<Upload className="w-4 h-4" />}>
+                <Button type="button" size="sm" variant="ghost" onClick={() => fileRef.current?.click()} disabled={locked} leftIcon={<Upload className="w-4 h-4" />}>
                   {tr('Upload subtitle file')}
                 </Button>
                 {manualName && <span className="inline-flex items-center gap-1 text-xs text-fg-muted"><FileUp className="w-3.5 h-3.5" />{manualName}</span>}
-                <input value={manualTitle} onChange={(e) => setManualTitle(e.target.value)} disabled={busy} placeholder={tr('Title (optional)')}
+                <input value={manualTitle} onChange={(e) => setManualTitle(e.target.value)} disabled={locked} placeholder={tr('Title (optional)')}
                   className="min-w-0 flex-1 rounded-md border border-border bg-canvas px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-accent/40" />
               </div>
-              <input value={linkInput} onChange={(e) => setUrl(e.target.value)} disabled={busy} placeholder={tr('YouTube link (optional, for timestamp links)')}
+              <input value={linkInput} onChange={(e) => setUrl(e.target.value)} disabled={locked} placeholder={tr('YouTube link (optional, for timestamp links)')}
                 className="w-full rounded-md border border-border bg-canvas px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-accent/40" />
             </div>
           )}
 
           <div className="flex flex-wrap items-center gap-2">
-            <Button type="submit" variant="primary" loading={busy} disabled={busy || (mode === 'link' ? !linkInput.trim() : !manualText.trim())}
+            <Button type="submit" variant="primary" loading={busy} disabled={locked || (mode === 'link' ? !linkInput.trim() : !manualText.trim())}
               leftIcon={!busy ? <Sparkles className="w-4 h-4" /> : undefined} data-testid="study-generate">
               {busy ? tr('Working…') : tr('Generate study notes')}
             </Button>
             <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
               {tr('Notes language')}
-              <select value={notesLanguageState} onChange={(e) => setNotesLanguage(e.target.value as NotesLanguage)} disabled={busy} data-testid="study-language"
+              <select value={notesLanguageState} onChange={(e) => setNotesLanguage(e.target.value as NotesLanguage)} disabled={locked} data-testid="study-language"
                 className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                 <option value="English">English</option>
                 <option value="Hindi">हिन्दी (Hindi)</option>
@@ -517,7 +543,7 @@ export function StudyView() {
             <ul className="divide-y divide-border">
               {history.map((h) => (
                 <li key={h.key} className="flex items-center gap-2 py-1.5">
-                  <button type="button" onClick={() => { setError(null); show(h, true); }} disabled={busy}
+                  <button type="button" onClick={() => { setError(null); show(h, true); }} disabled={locked}
                     className={cn('min-w-0 flex-1 truncate text-left text-sm hover:text-accent', entry?.key === h.key ? 'text-accent' : 'text-fg-muted')} title={h.title}>
                     {h.title}
                   </button>
@@ -526,7 +552,7 @@ export function StudyView() {
                     h.coverage.status === 'complete' ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300')}>
                     {h.coverage.status === 'complete' ? tr('Complete') : h.coverage.status === 'partial' ? tr('Partial') : tr('Unverified')}
                   </span>
-                  <button type="button" onClick={() => removeEntry(h.key)} className="shrink-0 rounded p-1 text-fg-subtle hover:text-danger hover:bg-surface-2" title={tr('Remove')} aria-label={tr('Remove')}>
+                  <button type="button" onClick={() => removeEntry(h.key)} disabled={locked} className="shrink-0 disabled:opacity-50 rounded p-1 text-fg-subtle hover:text-danger hover:bg-surface-2" title={tr('Remove')} aria-label={tr('Remove')}>
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </li>

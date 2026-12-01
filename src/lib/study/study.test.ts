@@ -145,6 +145,33 @@ describe('study requests', () => {
     fetchMock.mockResolvedValue(reply(200, { ok: true, service: 'study' }));
     expect(await studyProtocol()).toBe(1);
   });
+
+  it('treats the deployed v1 answer ({ ok: true }) as protocol 1 and caches it', async () => {
+    fetchMock.mockResolvedValue(reply(200, { ok: true }));
+    expect(await studyProtocol()).toBe(1);
+    expect(await studyProtocol()).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an inconclusive probe as unknown (0) and probes again next time', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('offline'));
+    expect(await studyProtocol()).toBe(0);
+    fetchMock.mockResolvedValueOnce(reply(503, { error: 'boot' }));
+    expect(await studyProtocol()).toBe(0);
+    fetchMock.mockResolvedValueOnce(new Response('<html>gateway</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }));
+    expect(await studyProtocol()).toBe(0);
+    fetchMock.mockResolvedValueOnce(reply(200, { ok: true, protocol: 2 }));
+    expect(await studyProtocol()).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads the retry hint from the JSON body (Retry-After is not readable cross-origin)', async () => {
+    fetchMock.mockResolvedValueOnce(reply(429, { code: 'rate_limited', error: 'slow', retryable: true, retry_after: 7 }));
+    const err = await requestChunkNotes({ language: 'English', title: null, chunk: { index: 0, total: 1, start: 0, end: 1, text: 'x', contextLines: 0, timed: true } }).catch((e) => e);
+    expect(err).toBeInstanceOf(StudyError);
+    expect(err.code).toBe('rate_limited');
+    expect(err.retryAfterMs).toBe(7000);
+  });
 });
 
 describe('study history cache', () => {

@@ -1,6 +1,7 @@
 /**
  * Manual transcript import: the supported fallback when a video has no
- * downloadable captions. Accepts SubRip (.srt), WebVTT (.vtt), YouTube's
+ * downloadable captions. Accepts SubRip (.srt), WebVTT (.vtt), YouTube
+ * SubViewer (.sbv: `0:00:01.000,0:00:04.000` cue lines), YouTube's
  * "Show transcript" copy format (`0:00` lines followed by text), inline
  * `[m:ss] text` lines, or plain untimed text.
  *
@@ -13,7 +14,7 @@ import { parseTimestamp } from './chunk.ts';
 export interface ParsedSubtitles {
   segments: TranscriptSegment[];
   timed: boolean;
-  format: 'srt' | 'vtt' | 'timestamped' | 'plain';
+  format: 'srt' | 'vtt' | 'sbv' | 'timestamped' | 'plain';
 }
 
 /** Upper bound for an imported transcript (≈ 10+ hours of speech). */
@@ -31,6 +32,25 @@ function cueSeconds(label: string): number {
 function stripMarkup(text: string): string {
   // Drop ASS/SSA override blocks like {\an8}, then share the caption cleaner (loop-until-stable tag strip + single-pass entity decode).
   return cleanCaptionText(text.replace(/\{\\[^}]*\}/g, ''));
+}
+
+/** SBV cue line: `H:MM:SS.mmm,H:MM:SS.mmm` (YouTube's SubViewer export). */
+const SBV_LINE = /^\s*(\d{1,2}:\d{2}:\d{2}\.\d{1,3}),(\d{1,2}:\d{2}:\d{2}\.\d{1,3})\s*$/;
+
+function parseSbv(text: string): TranscriptSegment[] {
+  const out: TranscriptSegment[] = [];
+  for (const block of text.replace(/\r\n?/g, '\n').split(/\n{2,}/)) {
+    const lines = block.split('\n');
+    const at = lines.findIndex((l) => SBV_LINE.test(l));
+    if (at < 0) continue;
+    const m = SBV_LINE.exec(lines[at])!;
+    const start = cueSeconds(m[1]);
+    const end = cueSeconds(m[2]);
+    const body = stripMarkup(lines.slice(at + 1).join(' '));
+    if (!body) continue;
+    out.push({ start, duration: Math.max(0, end - start), text: body });
+  }
+  return out;
 }
 
 function parseCues(text: string): TranscriptSegment[] {
@@ -99,6 +119,11 @@ export function parseSubtitles(input: string, filename = ''): ParsedSubtitles {
   if (lower.endsWith('.vtt') || /^WEBVTT/.test(text.trim()) || lower.endsWith('.srt') || CUE_LINE.test(text.split('\n').find((l) => l.includes('-->')) ?? '')) {
     const cues = parseCues(text);
     if (cues.length) return { segments: cues, timed: true, format: lower.endsWith('.vtt') || /^WEBVTT/.test(text.trim()) ? 'vtt' : 'srt' };
+  }
+
+  if (lower.endsWith('.sbv') || SBV_LINE.test(text.split('\n').find((l) => l.trim()) ?? '')) {
+    const cues = parseSbv(text);
+    if (cues.length) return { segments: cues, timed: true, format: 'sbv' };
   }
 
   const stamped = parseTimestamped(text);

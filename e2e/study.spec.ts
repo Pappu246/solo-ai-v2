@@ -159,3 +159,46 @@ test.describe('study: Hindi', () => {
     expect(posts.length).toBeGreaterThan(0);
   });
 });
+
+test.describe('study: legacy backend (the deployed v1 function)', () => {
+  test.use({ backendOptions: { study: { legacy: true } } });
+
+  test('labels the environment and never presents single-call results as complete', async ({ page, backend }) => {
+    await page.goto('/study');
+    const banner = page.getByTestId('study-legacy-backend');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('older study service');
+    await expect(page.getByText(/reads the whole transcript/)).toHaveCount(0);
+
+    await page.getByTestId('study-url').fill(VIDEO);
+    await page.getByTestId('study-generate').click();
+    await expect(page.getByTestId('study-result')).toBeVisible();
+    const coverage = page.getByTestId('study-coverage');
+    await expect(coverage).toHaveAttribute('data-status', 'unverified');
+    await expect(coverage).toContainText('Coverage not verified');
+    await expect(page.getByText('Complete coverage')).toHaveCount(0);
+    await expect(page.getByTestId('study-history')).toContainText('Unverified');
+    await expect(page.getByTestId('study-retry-missing')).toHaveCount(0);
+    // Exactly one legacy request in the old shape (no chunked actions, no automatic retry).
+    expect(backend.studyLegacyPosts).toEqual([{ url: VIDEO, language: 'English' }]);
+    // The question with an invalid answer index was dropped, not defaulted to option A.
+    await page.getByTestId('study-tab-quiz').click();
+    await expect(page.getByTestId('study-quiz-question')).toHaveCount(1);
+    // The legacy banner and unverified badge are accessible (contrast, roles).
+    const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).include('[data-testid="study-legacy-backend"]').include('[data-testid="study-coverage"]').analyze();
+    const serious = results.violations.filter((v) => v.impact === 'serious' || v.impact === 'critical');
+    expect(serious.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(' ')).join(', ')}`)).toEqual([]);
+  });
+
+  test('refuses transcript import instead of studying the video captions', async ({ page, backend }) => {
+    await page.goto('/study');
+    await expect(page.getByTestId('study-legacy-backend')).toBeVisible();
+    await page.getByRole('tab', { name: /paste|import/i }).click();
+    await page.getByTestId('study-manual-text').fill('0:00 my own lecture notes\n0:10 second line');
+    await page.getByTestId('study-generate').click();
+    await expect(page.getByTestId('study-error')).toHaveAttribute('data-code', 'unsupported');
+    await expect(page.getByTestId('study-result')).toHaveCount(0);
+    expect(backend.studyLegacyPosts).toEqual([]);
+  });
+});
+

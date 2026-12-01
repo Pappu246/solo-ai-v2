@@ -134,6 +134,7 @@ async function toStudyError(res: Response): Promise<StudyError> {
   let retryable: boolean | undefined;
   let fallback: 'manual_transcript' | null | undefined;
   let detail: string | undefined;
+  let bodyRetryAfterMs: number | null = null;
   try {
     const data = await res.json() as Record<string, unknown>;
     if (typeof data.code === 'string') code = data.code;
@@ -141,9 +142,13 @@ async function toStudyError(res: Response): Promise<StudyError> {
     if (typeof data.retryable === 'boolean') retryable = data.retryable;
     if (data.fallback === 'manual_transcript') fallback = 'manual_transcript';
     if (typeof data.request_id === 'string') detail = `request ${data.request_id}`;
+    // Cross-origin responses cannot expose Retry-After unless allowed, so the server repeats it in the body.
+    if (typeof data.retry_after === 'number' && Number.isFinite(data.retry_after) && data.retry_after >= 0) {
+      bodyRetryAfterMs = Math.min(data.retry_after, 60) * 1000;
+    }
   } catch { /* keep the HTTP-derived code */ }
   return new StudyError(studyErrorMessage(code, message || `The study service returned HTTP ${res.status}.`), res.status, code, {
-    retryable, fallback, detail, retryAfterMs: retryAfter(res),
+    retryable, fallback, detail, retryAfterMs: retryAfter(res) ?? bodyRetryAfterMs,
   });
 }
 
@@ -171,19 +176,29 @@ async function postStudy<T>(body: Record<string, unknown>, signal?: AbortSignal)
 
 // ── Protocol detection ─────────────────────────────────────────────────────
 
-let protocolPromise: Promise<number> | null = null;
+/**
+ * 2 = chunked pipeline confirmed (GET answered `{ protocol: 2 }`).
+ * 1 = legacy single-call service (GET answered without a protocol, as the v1 function does).
+ * 0 = unknown (network error, 401, 5xx…): not cached, and callers must not assume 2.
+ */
+export type StudyProtocol = 0 | 1 | 2;
 
-/** 2 = chunked pipeline available; 1 = only the legacy single call. Cached per session. */
-export function studyProtocol(): Promise<number> {
-  protocolPromise ??= (async () => {
+let protocolPromise: Promise<StudyProtocol> | null = null;
+
+/** Detect the deployed study service. Definitive answers (1 or 2) are cached per session. */
+export function studyProtocol(): Promise<StudyProtocol> {
+  protocolPromise ??= (async (): Promise<StudyProtocol> => {
+    let result: StudyProtocol = 0;
     try {
       const res = await fetch(STUDY_FUNCTION_URL, { method: 'GET', headers: await studyHeaders() });
-      if (!res.ok) return 2; // unknown → try the new protocol; legacy responses are still detected
-      const data = await res.json().catch(() => ({})) as { protocol?: unknown };
-      return data.protocol === 2 ? 2 : 1;
-    } catch {
-      return 2;
-    }
+      if (res.ok) {
+        const data = await res.json().catch(() => null) as { protocol?: unknown } | null;
+        // Only a well-formed JSON health answer counts; anything else stays unknown.
+        if (data && typeof data === 'object') result = data.protocol === 2 ? 2 : 1;
+      }
+    } catch { /* unknown */ }
+    if (result === 0) protocolPromise = null; // retry the probe next time
+    return result;
   })();
   return protocolPromise;
 }

@@ -95,6 +95,15 @@ export function createStudyHandler(deps: StudyDeps): (req: Request) => Promise<R
       });
     const fail = (code: string, message: string, status: number, extra: Record<string, unknown> = {}) =>
       json({ error: message, code, request_id: id, ...extra }, status);
+    // Per-minute budgets are fixed windows aligned to the minute (see consume_usage), so the
+    // next window opens at the top of the next minute. Sent in the body because a cross-origin
+    // browser cannot read a non-safelisted Retry-After header unless it is exposed.
+    const rateLimited = () => {
+      const retryAfter = 60 - (Math.floor(Date.now() / 1000) % 60) + 1;
+      const res = fail('rate_limited', 'You are making too many requests. Please wait a moment.', 429, { retryable: true, retry_after: retryAfter });
+      res.headers.set('Retry-After', String(retryAfter));
+      return res;
+    };
     const log = (event: string, fields: Record<string, unknown> = {}) => deps.log(id, event, fields);
 
     if (req.method === 'OPTIONS') return new Response(null, { headers: deps.cors(req) });
@@ -109,9 +118,7 @@ export function createStudyHandler(deps: StudyDeps): (req: Request) => Promise<R
         });
       }
       if (req.method !== 'POST') return fail('method_not_allowed', 'Method not allowed', 405);
-      if (!deps.rateLimit(user.id)) {
-        return fail('rate_limited', 'You are making too many requests. Please wait a moment.', 429);
-      }
+      if (!deps.rateLimit(user.id)) return rateLimited();
 
       const access = await deps.resolveAccess(user, req);
       if (access !== 'approved') {
@@ -133,13 +140,8 @@ export function createStudyHandler(deps: StudyDeps): (req: Request) => Promise<R
       const checkUsage = async (): Promise<Response | null> => {
         const decision = await usage.checkChat(user.id);
         if (decision.allowed) return null;
-        return fail(
-          decision.reason === 'minute' ? 'rate_limited' : 'usage_limit',
-          decision.reason === 'minute'
-            ? 'You are making too many requests. Please wait a moment.'
-            : 'You have reached your usage limit for now. Please try again later.',
-          429,
-        );
+        if (decision.reason === 'minute') return rateLimited();
+        return fail('usage_limit', 'You have reached your usage limit for now. Please try again later.', 429, { retryable: false });
       };
       const generationFailure = (error: unknown): Response => {
         if (error instanceof StudyGenerationError) {

@@ -117,6 +117,8 @@ export interface ChunkState {
   error?: string;
   code?: string;
   notes?: ChunkNotes;
+  /** Hash of the exact text sent for this part; proves a re-fetched transcript is the same one. */
+  fingerprint?: string;
 }
 
 export interface StudyCoverage {
