@@ -18,7 +18,7 @@
  */
 import { test, expect } from './support/fixtures';
 import type { Page, Locator } from '@playwright/test';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -292,46 +292,38 @@ async function printPdf(
   // Strip preview-only chrome: page-boundary ticks, editor styles, and the
   // <title> element (Chromium renders its text as a duplicate text item on
   // page 1 of the print output).
-  let docHtml = srcdoc
+  const docHtml = srcdoc
     .replace(/<style>\s*body \{ position: relative; \}[\s\S]*?<\/style>/g, '')
     .replace(/<div class="pdf-page-guides"[^>]*>[\s\S]*?<\/div>/g, '')
     .replace(/<style>\s*\.doc \.body[\s\S]*?<\/style>/g, '')
     .replace(/<title>[\s\S]*?<\/title>/i, '');
 
-  // If image URLs are provided, write each image to a temp file and replace
-  // the URL in the HTML with a file:// path. This ensures the print page (loaded
-  // via file://) can load the image from the same origin — avoiding CORS and
-  // mixed-content issues that prevent Chromium's print engine from embedding
-  // images as XObjects.
-  if (opts.images) {
-    const base = join(tmpdir(), `pdf-studio-imgs-${Date.now()}`);
-    mkdirSync(base, { recursive: true });
-    for (const [url, buf] of Object.entries(opts.images)) {
-      const ext = url.includes('.svg') ? 'svg' : 'png';
-      const filePath = join(base, `img-${Buffer.from(url).toString('base64').replace(/[/+]/g, '_')}.${ext}`);
-      writeFileSync(filePath, buf);
-      docHtml = docHtml.split(url).join('file://' + filePath);
-    }
-  }
-
-  // The sandbox has no system fonts, so install the Latin and Devanagari
-  // faces via fontconfig (FONTCONFIG_FILE). The document font stack already
-  // references 'Noto Sans' (Latin) and 'Noto Sans Devanagari' (Hindi); the
-  // fontconfig aliases map 'Noto Sans' -> 'Open Sans' and provide the
-  // Devanagari face directly. Using system fonts (rather than @font-face
-  // data URLs) lets Chromium's print engine shape Devanagari conjuncts with
-  // correct metrics, so extracted text has no spurious inter-word spaces.
-  //
-  // Chromium's print engine only embeds images as XObjects when the page is
-  // loaded via a real navigation (goto), not via setContent. setContent creates
-  // the DOM without going through the network stack the print engine hooks into,
-  // so images never get embedded — even after decoding. Writing the HTML to a
-  // temp file and navigating via file:// triggers the full load pipeline and
-  // the print engine embeds images as real XObjects.
-  const htmlPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.html`);
-  writeFileSync(htmlPath, docHtml, 'utf8');
+  // Serve the document and any test images over HTTP via page.route() on the
+  // print page itself. This gives the print page a real HTTP origin, so
+  // Chromium's print engine embeds images as real XObjects. Using file:// for
+  // images does not work — Chromium's print engine treats file:// images
+  // differently and does not embed them as XObjects.
+  const printUrl = 'http://pdf-studio-print.test/';
   const printPage = await page.context().newPage();
-  await printPage.goto('file://' + htmlPath, { waitUntil: 'networkidle' });
+  await printPage.route('**/*', (route) => {
+    const reqUrl = route.request().url();
+    // Serve test images if their URL matches.
+    if (opts.images) {
+      for (const [imgUrl, buf] of Object.entries(opts.images)) {
+        if (reqUrl === imgUrl || reqUrl.startsWith(imgUrl)) {
+          route.fulfill({ status: 200, contentType: 'image/png', body: buf });
+          return;
+        }
+      }
+    }
+    // Serve the document HTML for the base URL.
+    if (reqUrl.startsWith(printUrl)) {
+      route.fulfill({ status: 200, contentType: 'text/html', body: docHtml });
+      return;
+    }
+    route.abort();
+  });
+  await printPage.goto(printUrl, { waitUntil: 'networkidle' });
   // Ensure fonts are fully loaded before printing.
   await printPage.evaluate(() => document.fonts.ready);
   const pdfPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.pdf`);
