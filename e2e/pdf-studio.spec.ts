@@ -441,13 +441,13 @@ function smallPng(): Buffer {
 }
 
 /**
- * Fixed test-image URL used in image XObject tests. The image buffer is
- * passed to printPdf via the `images` option, which writes it to a temp file
- * and replaces the URL with a file:// path — so the print page (loaded via
- * file://) can load the image from the same origin, letting Chromium's print
- * engine embed it as a real XObject.
+ * Fixed test-image URL used in image XObject tests. Must be on the same
+ * origin as the print document (pdf-studio-print.test) so Chromium's print
+ * engine embeds it as a real XObject — cross-origin images are not
+ * embedded. The image buffer is passed to printPdf via the `images` option,
+ * which serves it via page.route() on the print page.
  */
-const TEST_IMAGE_URL = 'http://pdf-studio-test.test/img.png';
+const TEST_IMAGE_URL = 'http://pdf-studio-print.test/img.png';
 
 /**
  * A deterministic byte payload of the given size for image-accounting tests.
