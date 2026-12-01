@@ -285,6 +285,7 @@ async function printPdf(
     format?: 'A4' | 'Letter' | 'A3' | 'Legal';
     landscape?: boolean;
     images?: Record<string, Buffer>;
+    printBackground?: boolean;
   } = {},
 ): Promise<Buffer> {
   // Read the LIVE preview DOM so printed output reflects in-preview edits.
@@ -331,7 +332,7 @@ async function printPdf(
     path: pdfPath,
     format: opts.format ?? 'A4',
     landscape: opts.landscape ?? false,
-    printBackground: true,
+    printBackground: opts.printBackground ?? true,
   });
   await printPage.close();
   return readFileSync(pdfPath);
@@ -431,11 +432,12 @@ function tinyPng(): Buffer {
 }
 
 /**
- * A visible 50×50 RGBA PNG (solid red). Used for image XObject assertions.
+ * A visible 300×200 RGBA PNG (solid blue). Used for image XObject assertions.
+ * Large enough for Chromium's print engine to embed as a real image XObject.
  */
 function smallPng(): Buffer {
   return Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAAV0lEQVR4nO3PQQ0AIBDAMDThXwCuQAbLpY/913X2vhNavwdAQOKB1AKpBVILpBZILZBaILVAaoHUAqkFUgukFkgtkFogtUBqgdQCqQVSC6QWSC2QWmMgD3/cLSiS6L/aAAAAAElFTkSuQmCC',
+    'iVBORw0KGgoAAAANSUhEUgAAASwAAADICAYAAABS39xVAAACq0lEQVR4nO3UMQ0AIADAMIQhDIm4Agt8ZEmP/rs25toHoGD8DgB4ZVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARkXQP1+LKoFd1cAAAAASUVORK5CYII=',
     'base64',
   );
 }
@@ -959,7 +961,7 @@ test.describe('PDF Studio', () => {
     await expect(page.locator(PREVIEW_FRAME)).toBeVisible();
     await expect(page.frameLocator(PREVIEW_FRAME).locator('body')).toContainText('Print Section 40', { timeout: 30_000 });
 
-    const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() } });
+    const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() }, printBackground: false });
     expect(buffer.subarray(0, 5)).toEqual(Buffer.from('%PDF-'));
 
     const analysis = await analyzePdf(buffer);
@@ -2068,7 +2070,7 @@ test.describe('PDF Studio', () => {
       '## Sharp Output\n\nText content for sharpness verification.\n\n'
       + `![diagram](${TEST_IMAGE_URL})\n`,
     );
-    const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() } });
+    const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() }, printBackground: false });
     const analysis = await analyzePdf(buffer);
     // The image is embedded as a real XObject (not flattened into a raster
     // of the whole page), and text stays vector.
