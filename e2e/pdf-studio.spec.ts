@@ -302,6 +302,17 @@ async function printPdf(page: Page, opts: { format?: 'A4' | 'Letter' | 'A3' | 'L
   await printPage.setContent(docHtml, { waitUntil: 'networkidle' });
   // Ensure fonts are fully loaded before printing.
   await printPage.evaluate(() => document.fonts.ready);
+  // Ensure all images (including data: URL images) are decoded before
+  // printing. `networkidle` does not wait for data URL image decoding, and
+  // Chromium's print engine drops images that haven't finished loading —
+  // causing image XObject assertions to fail intermittently.
+  await printPage.evaluate(() => Promise.all(
+    Array.from(document.images).map(img =>
+      img.complete
+        ? Promise.resolve()
+        : new Promise(resolve => { img.onload = resolve; img.onerror = resolve; }),
+    ),
+  ));
   const pdfPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.pdf`);
   await printPage.pdf({
     path: pdfPath,
