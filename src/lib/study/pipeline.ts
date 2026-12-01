@@ -318,15 +318,17 @@ export async function runStudy(options: RunOptions): Promise<StudyEntry> {
 }
 
 /**
- * True when a re-fetched plan is the transcript the stored notes were made from:
- * same parts, same boundaries and segment counts, and (when recorded) the same text.
+ * True only when a re-fetched plan is provably the transcript the stored notes were made from:
+ * same parts, same boundaries and segment counts, and the same text. Text can only be proved
+ * with a recorded fingerprint, so a part saved without one (older entries) never matches:
+ * edited captions with unchanged boundaries would otherwise mix new text with old notes.
  */
 export function sameTranscript(stored: ChunkState[], fresh: TranscriptPlan['chunks']): boolean {
   if (stored.length !== fresh.length) return false;
   return stored.every((s, i) => {
     const f = fresh[i];
     if (f.index !== s.index || f.start !== s.start || f.end !== s.end || f.segments !== s.segments) return false;
-    return s.fingerprint === undefined || s.fingerprint === hashText(f.text);
+    return s.fingerprint !== undefined && s.fingerprint === hashText(f.text);
   });
 }
 
@@ -371,6 +373,10 @@ export async function regenerateChunks(options: RegenerateOptions): Promise<Stud
     // video for timestamp links) must never be swapped for the video's captions.
     if (entry.coverage.source !== 'youtube' || !entry.input.url) {
       throw new StudyError(translate('The imported transcript is no longer stored. Import it again to regenerate.'), 400, 'unsupported', { retryable: false });
+    }
+    // Saved before per-part fingerprints existed: a re-fetch could not be proved to be the same text.
+    if (entry.chunks.some((c) => c.fingerprint === undefined)) {
+      throw new StudyError(translate('These notes were saved by an older version, so their transcript cannot be checked. Generate them again.'), 409, 'transcript_changed', { retryable: false });
     }
     const res = await withRetry(() => api.transcript({ url: entry.input.url, language }, signal), { retries: 2, backoffMs: options.backoffMs ?? 2000, sleep, signal });
     if (res.kind !== 'plan' || !sameTranscript(entry.chunks, res.plan.chunks)) {

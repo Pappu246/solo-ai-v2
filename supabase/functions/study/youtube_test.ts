@@ -4,6 +4,7 @@
  */
 import {
   StudyFetchError,
+  MAX_TAG_PASSES,
   classicCaptionText,
   cleanCaptionText,
   extractJsonArray,
@@ -13,6 +14,7 @@ import {
   parseWatchPage,
   pickTrack,
   rankTracks,
+  stripTags,
 } from "./youtube.ts";
 import type { FetchLike } from "./youtube.ts";
 
@@ -324,6 +326,45 @@ Deno.test("cleanCaptionText strips nested tag fragments until none remain", () =
   assertEquals(cleanCaptionText("<scr<b>ipt>alert(1)</scr</b>ipt> hi"), "alert(1) hi");
   assertEquals(cleanCaptionText("a <<b>i>b"), "a b");
   const out = cleanCaptionText("x <script src=y");
+  assert(!/<[a-z/!?]/i.test(out), `tag opener survived: ${out}`);
+});
+
+Deno.test("stripTags removes a whole run of '<' before a tag start, so removal cannot create a new opener (Codex review)", () => {
+  // Dropping only the last '<' of "<<a" used to leave "<a".
+  for (const input of ["<<a", "<<<script", "x <</b", "<<!-- c", "<<?xml", "<".repeat(50) + "img"]) {
+    const out = stripTags(input);
+    assert(!/<[a-z/!?]/i.test(out), `tag opener survived in ${JSON.stringify(input)}: ${JSON.stringify(out)}`);
+  }
+  assertEquals(stripTags("<<a"), "a");
+  // A run that is not followed by a tag start is real text.
+  assertEquals(stripTags("a << b"), "a << b");
+  assertEquals(stripTags("<<5"), "<<5");
+});
+
+Deno.test("cleaning hostile 1M-character input is linear and leaves no tag (Codex review: no quadratic loop)", () => {
+  const M = 1_000_000;
+  const inputs: Record<string, string> = {
+    nestedOpeners: "<a".repeat(M / 3) + ">".repeat(M / 3),
+    deepNest: "<b".repeat(M / 4) + "x" + ">".repeat(M / 4),
+    openersWithoutClose: "<a ".repeat(M / 3),
+    lessThanRunNoTag: "<".repeat(M) + "5",
+    lessThanRunThenTag: "<".repeat(M) + "a",
+  };
+  for (const [name, input] of Object.entries(inputs)) {
+    const t0 = performance.now();
+    const out = cleanCaptionText(input);
+    const ms = performance.now() - t0;
+    assert(!/<[a-z/!?]/i.test(out), `${name}: tag opener survived`);
+    // ~70 ms locally; the old until-stable loop needed ~0.9 s for just 48k characters
+    // and grows quadratically (minutes at 1M). 2 s leaves plenty of CI headroom.
+    assert(ms < 2000, `${name}: cleaning took ${Math.round(ms)} ms`);
+  }
+});
+
+Deno.test("tag unwrapping is bounded: deeper nesting than the pass limit still yields no tag", () => {
+  const depth = MAX_TAG_PASSES + 3;
+  const input = "<b".repeat(depth) + ">" + "x" + ">".repeat(depth - 1);
+  const out = stripTags(input);
   assert(!/<[a-z/!?]/i.test(out), `tag opener survived: ${out}`);
 });
 

@@ -296,21 +296,35 @@ function codePoint(n: number): string {
   return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : '';
 }
 
+/** Tag-removal passes before the final guard; each pass is linear, so the whole clean stays O(n). */
+export const MAX_TAG_PASSES = 4;
+
 /**
- * Remove markup tags (a `<` followed by a letter, `/`, `!` or `?`), repeating
- * until stable so nested fragments like `<scr<b>ipt>` cannot survive.
+ * Remove markup tags (a `<` followed by a letter, `/`, `!` or `?`).
+ *
+ * A few linear passes unwrap ordinary nesting such as `<scr<b>ipt>` cleanly.
+ * The pass count is bounded: looping "until stable" is quadratic on hostile
+ * input (one inner tag per pass over a 1M-character import).
+ *
+ * Safety does not depend on the passes. The final guard removes every
+ * maximal run of `<` that is followed by a tag-start character. Removing the
+ * whole run (not just its last `<`) means removal cannot create a new opener:
+ * `<<a` becomes `a`, not `<a`. After the guard, no `<` in the output is
+ * followed by a letter, `/`, `!` or `?`, so the result contains no tag.
+ * A spaced comparison such as `a < b` or `x<5` is real content and is kept.
  */
 export function stripTags(text: string): string {
-  let prev: string;
   let out = text;
-  do {
-    prev = out;
-    out = out.replace(/<[a-z/!?][^<>]*>/gi, '');
-  } while (out !== prev);
-  // A leftover `<` that could open a tag (`<script`, `</`, `<!`) is dropped; a
-  // spaced comparison such as `a < b` or `x<5` is real content and is kept.
-  return out.replace(/<(?=[a-z/!?])/gi, '');
+  for (let pass = 0; pass < MAX_TAG_PASSES; pass++) {
+    const next = out.replace(/<[a-z/!?][^<>]*>/gi, '');
+    if (next === out) break;
+    out = next;
+  }
+  // `/<+/g` consumes each maximal run once (no backtracking across the run), so this is linear too.
+  return out.replace(/<+/g, (run: string, at: number, all: string) => (TAG_START.test(all.charAt(at + run.length)) ? '' : run));
 }
+
+const TAG_START = /^[a-z/!?]$/i;
 
 /** Decode HTML/XML entities in a single pass, so `&amp;lt;` becomes `&lt;` (never `<`). */
 export function decodeEntities(text: string): string {

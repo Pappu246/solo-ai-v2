@@ -336,15 +336,40 @@ describe('regenerateChunks', () => {
     expect(regen.chunk).not.toHaveBeenCalled();
   });
 
-  it('rejects changed chunk boundaries for entries stored without fingerprints', async () => {
+  it('never re-fetches for entries saved without fingerprints, even when boundaries match (Codex review)', async () => {
     const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), ...fast });
     const old = { ...entry, chunkTexts: undefined, chunks: entry.chunks.map((c) => { const copy = { ...c }; delete copy.fingerprint; return copy; }) };
+    // Same parts, boundaries and segment counts, but the caption text was edited.
+    const edited = plan(3);
+    edited.chunks[1] = { ...edited.chunks[1], text: 'edited captions with the same boundaries' };
     const shifted = plan(3);
     shifted.chunks[1] = { ...shifted.chunks[1], start: 590 };
+    // Without a fingerprint nothing can prove the text is unchanged, so nothing matches.
+    expect(sameTranscript(old.chunks, edited.chunks)).toBe(false);
+    expect(sameTranscript(old.chunks, plan(3).chunks)).toBe(false);
     expect(sameTranscript(old.chunks, shifted.chunks)).toBe(false);
-    expect(sameTranscript(old.chunks, plan(3).chunks)).toBe(true);
-    const err = await regenerateChunks({ entry: old, chunkIndexes: [1], api: api({ transcript: vi.fn(async () => ({ kind: 'plan' as const, plan: shifted })) }), ...fast }).catch((e) => e);
+    const transcript = vi.fn(async () => ({ kind: 'plan' as const, plan: edited }));
+    const chunk = vi.fn();
+    const err = await regenerateChunks({ entry: old, chunkIndexes: [1], api: api({ transcript, chunk }), ...fast }).catch((e) => e);
+    expect(err).toBeInstanceOf(StudyError);
     expect(err.code).toBe('transcript_changed');
+    expect(err.message).toMatch(/older version/);
+    expect(transcript).not.toHaveBeenCalled();
+    expect(chunk).not.toHaveBeenCalled();
+    // Even one part missing its fingerprint is enough to refuse.
+    const mixed = { ...entry, chunkTexts: undefined, chunks: entry.chunks.map((c, i) => { const copy = { ...c }; if (i === 2) delete copy.fingerprint; return copy; }) };
+    const err2 = await regenerateChunks({ entry: mixed, chunkIndexes: [0], api: api({ transcript }), ...fast }).catch((e) => e);
+    expect(err2.code).toBe('transcript_changed');
+    expect(transcript).not.toHaveBeenCalled();
+  });
+
+  it('still regenerates from a re-fetch when every part has a matching fingerprint', async () => {
+    const entry = await runStudy({ url: 'dQw4w9WgXcQ', language: 'English', api: api(), ...fast });
+    expect(sameTranscript(entry.chunks, plan(3).chunks)).toBe(true);
+    const transcript = vi.fn(async () => ({ kind: 'plan' as const, plan: plan(3) }));
+    const next = await regenerateChunks({ entry: { ...entry, chunkTexts: undefined }, chunkIndexes: [1], api: api({ transcript }), ...fast });
+    expect(transcript).toHaveBeenCalledTimes(1);
+    expect(next.chunks[1].status).toBe('done');
   });
 
   it('records a fingerprint of the exact text of every part', async () => {

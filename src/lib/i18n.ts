@@ -432,6 +432,7 @@ const HI: Record<string, string> = {
   'These notes were made by an older version. Generate them again to use this.': 'ये नोट्स पुराने वर्ज़न से बने हैं। इसका उपयोग करने के लिए इन्हें फिर से बनाएँ।',
   'The imported transcript is no longer stored. Import it again to regenerate.': 'इम्पोर्ट की गई ट्रांसक्रिप्ट अब सेव नहीं है। दोबारा बनाने के लिए उसे फिर से इम्पोर्ट करें।',
   'The transcript changed since these notes were made. Generate them again.': 'इन नोट्स के बनने के बाद ट्रांसक्रिप्ट बदल गई है। इन्हें फिर से बनाएँ।',
+  'These notes were saved by an older version, so their transcript cannot be checked. Generate them again.': 'ये नोट्स पुराने संस्करण में सहेजे गए थे, इसलिए इनकी ट्रांसक्रिप्ट की जाँच नहीं हो सकती। इन्हें फिर से बनाएँ।',
   'Coverage could not be verified for these notes.': 'इन नोट्स की कवरेज सत्यापित नहीं हो सकी।',
   'Example': 'उदाहरण',
   'Imported transcript': 'इम्पोर्ट की गई ट्रांसक्रिप्ट',

@@ -112,3 +112,15 @@ on two lines
   // Detected from content even without the extension.
   assertEquals(parseSubtitles(sbv).format, "sbv");
 });
+
+Deno.test("an import at the size limit with nested tag fragments parses quickly (Codex review)", () => {
+  const body = "<i".repeat(Math.floor((MAX_IMPORT_CHARS - 40) / 3)) + ">".repeat(Math.floor((MAX_IMPORT_CHARS - 40) / 3));
+  const input = "00:00:01,000 --> 00:00:04,000\n" + body;
+  assert(input.length <= MAX_IMPORT_CHARS);
+  const t0 = performance.now();
+  const parsed = parseSubtitles(input);
+  const ms = performance.now() - t0;
+  assert(ms < 3000, `parsing took ${Math.round(ms)} ms`);
+  for (const seg of parsed.segments) assert(!/<[a-z/!?]/i.test(seg.text), "tag opener survived");
+});
+
