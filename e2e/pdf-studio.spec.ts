@@ -205,86 +205,160 @@ if (typeof PromiseCtor.withResolvers !== 'function') {
 }
 
 /**
- * Recursively collect image XObject names from a PDF.js operator list,
- * including images nested inside form XObjects. Chromium's print engine
- * wraps images in form XObjects, so a top-level scan alone misses them.
+ * Parse a raw PDF byte buffer to find which pages carry image XObjects.
+ *
+ * Chromium's print engine wraps images in form XObjects, and PDF.js does
+ * not expose the nested operator lists. This parser works directly on the
+ * raw PDF bytes:
+ *
+ *   1. Extracts all indirect objects (obj N ... endobj).
+ *   2. Resolves the page tree (root → /Pages → individual /Page objects).
+ *   3. For each page, reads its /Resources → /XObject dictionary.
+ *   4. For each XObject reference, resolves the object and checks /Subtype:
+ *        - /Image → counts as an image on this page.
+ *        - /Form → recursively scans the form's own /Resources for images.
+ *
+ * This is genuine page-level verification: only pages whose resource tree
+ * contains image XObjects will report images.
  */
-async function collectImageNamesFromOps(
-  ops: { fnArray: number[]; argsArray: unknown[] },
-  pdfjs: { OPS: { paintImageXObject: number; paintInlineImageXObject: number; paintImageMaskXObject: number; paintFormXObjectBegin: number; paintFormXObjectEnd: number } },
-  pageObjs: { has: (name: string) => boolean; get: (name: string) => unknown },
-  depth = 0,
-): Promise<string[]> {
-  if (depth > 5) return [];
-  const names: string[] = [];
-  for (let j = 0; j < ops.fnArray.length; j++) {
-    const fn = ops.fnArray[j];
-    const args = ops.argsArray[j];
-    if (
-      fn === pdfjs.OPS.paintImageXObject
-      || fn === pdfjs.OPS.paintInlineImageXObject
-      || fn === pdfjs.OPS.paintImageMaskXObject
-    ) {
-      const name = Array.isArray(args) ? String(args[0]) : String(args);
-      names.push(name);
+function parsePageImageNamesFromPdf(buffer: Buffer): string[][] {
+  // Decode raw PDF bytes as latin1 (binary-safe string mapping).
+  const raw = buffer.toString('latin1');
+
+  // Step 1: Extract all indirect objects.
+  // Pattern: "N G obj" ... "endobj" — capture object number N and body.
+  const objMap = new Map<number, string>();
+  const objRegex = /(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRegex.exec(raw)) !== null) {
+    const objNum = parseInt(m[1], 10);
+    objMap.set(objNum, m[2]);
+  }
+
+  // Step 2: Find the document root (Catalog) → /Pages reference.
+  let pagesRootNum: number | null = null;
+  const catalogRegex = /\/Type\s*\/Catalog([\s\S]*?)\/Pages\s+(\d+)\s+\d+\s+R/;
+  const catalogMatch = raw.match(catalogRegex);
+  if (catalogMatch) {
+    pagesRootNum = parseInt(catalogMatch[2], 10);
+  }
+
+  // If no catalog found, try to find /Pages directly.
+  if (pagesRootNum === null) {
+    const pagesRegex = /\/Type\s*\/Pages([\s\S]*?)\/Kids\s*\[/;
+    const pagesMatch = raw.match(pagesRegex);
+    if (pagesMatch) {
+      // Find the object number of this /Pages object by looking backward.
+      const before = raw.slice(0, pagesMatch.index!);
+      const numMatch = before.match(/(\d+)\s+\d+\s+obj\s*$/);
+      if (numMatch) pagesRootNum = parseInt(numMatch[1], 10);
     }
-    // Form XObjects: fetch and recursively scan their operator lists.
-    if (fn === pdfjs.OPS.paintFormXObjectBegin && Array.isArray(args)) {
-      const formName = String(args[0]);
-      if (pageObjs.has(formName)) {
-        const formObj = pageObjs.get(formName) as {
-          getOperatorList?: () => Promise<{ fnArray: number[]; argsArray: unknown[] }>;
-        };
-        if (formObj?.getOperatorList) {
-          const formOps = await formObj.getOperatorList();
-          const nested = await collectImageNamesFromOps(formOps, pdfjs, pageObjs, depth + 1);
-          names.push(...nested);
+  }
+
+  // Collect all page object numbers from the page tree.
+  const pageObjNums: number[] = [];
+  if (pagesRootNum !== null) {
+    const pagesBody = objMap.get(pagesRootNum);
+    if (pagesBody) {
+      // /Kids array may contain direct refs or nested /Pages nodes.
+      const kidsMatch = pagesBody.match(/\/Kids\s*\[([\s\S]*?)\]/);
+      if (kidsMatch) {
+        const kidRefRegex = /(\d+)\s+\d+\s+R/g;
+        let km: RegExpExecArray | null;
+        while ((km = kidRefRegex.exec(kidsMatch[1])) !== null) {
+          const kidNum = parseInt(km[1], 10);
+          const kidBody = objMap.get(kidNum);
+          if (kidBody && /\/Type\s*\/Page[^s]/.test(kidBody)) {
+            pageObjNums.push(kidNum);
+          } else if (kidBody && /\/Type\s*\/Pages/.test(kidBody)) {
+            // Nested page tree node: recurse.
+            const nestedKids = kidBody.match(/\/Kids\s*\[([\s\S]*?)\]/);
+            if (nestedKids) {
+              const nestedRegex = /(\d+)\s+\d+\s+R/g;
+              let nm: RegExpExecArray | null;
+              while ((nm = nestedRegex.exec(nestedKids[1])) !== null) {
+                const nNum = parseInt(nm[1], 10);
+                const nBody = objMap.get(nNum);
+                if (nBody && /\/Type\s*\/Page[^s]/.test(nBody)) {
+                  pageObjNums.push(nNum);
+                }
+              }
+            }
+          }
         }
       }
     }
   }
+
+  // Step 3: For each page, find image XObjects in its resource tree.
+  const perPageImages: string[][] = [];
+
+  for (const pageNum of pageObjNums) {
+    const pageBody = objMap.get(pageNum)!;
+    const imageNames = findImagesInResources(pageBody, objMap, 0);
+    perPageImages.push(imageNames);
+  }
+
+  return perPageImages;
+}
+
+/**
+ * Given a PDF object body, find /Resources → /XObject references and
+ * resolve each to determine if it's an image (possibly nested in a form).
+ */
+function findImagesInResources(body: string, objMap: Map<number, string>, depth: number): string[] {
+  if (depth > 10) return [];
+  const names: string[] = [];
+
+  // Find /Resources dictionary (may be inline << >> or a reference).
+  const resMatch = body.match(/\/Resources\s*(?:<<([\s\S]*?)>>|(\d+)\s+\d+\s+R)/);
+  if (!resMatch) return names;
+
+  let resBody: string;
+  if (resMatch[1] !== undefined) {
+    resBody = resMatch[1];
+  } else if (resMatch[2] !== undefined) {
+    resBody = objMap.get(parseInt(resMatch[2], 10)) ?? '';
+  } else {
+    return names;
+  }
+
+  // Find /XObject sub-dictionary.
+  const xobjMatch = resBody.match(/\/XObject\s*<<([\s\S]*?)>>/);
+  if (!xobjMatch) return names;
+
+  // Parse XObject entries: /Name N G R
+  const xobjRegex = /(\/[^\s/]+)\s+(\d+)\s+\d+\s+R/g;
+  let xm: RegExpExecArray | null;
+  while ((xm = xobjRegex.exec(xobjMatch[1])) !== null) {
+    const name = xm[1];
+    const refNum = parseInt(xm[2], 10);
+    const refBody = objMap.get(refNum);
+    if (!refBody) continue;
+
+    if (/\/Subtype\s*\/Image/.test(refBody)) {
+      names.push(name);
+    } else if (/\/Subtype\s*\/Form/.test(refBody)) {
+      // Recursively scan the form XObject's own resources.
+      const nested = findImagesInResources(refBody, objMap, depth + 1);
+      names.push(...nested);
+    }
+  }
+
   return names;
 }
 
 /**
- * Check if a rendered page canvas contains colored (non-grayscale) pixels,
- * indicating an image is present. Text renders as black/gray; our test
- * image is a solid blue PNG with significantly different R/G/B channels.
- * This provides genuine page-level image verification: only pages where
- * the image actually renders will show colored pixels.
- */
-function canvasHasColoredPixels(canvas: { width: number; height: number; getContext: (type: string) => { getImageData: (x: number, y: number, w: number, h: number) => { data: Uint8ClampedArray } } | null }): boolean {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return false;
-  const w = canvas.width;
-  const h = canvas.height;
-  if (!w || !h) return false;
-  const imageData = ctx.getImageData(0, 0, w, h);
-  const data = imageData.data;
-  // Sample every 4th pixel for performance; check for colored (non-grayscale) pixels.
-  for (let i = 0; i < data.length; i += 16) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const maxC = Math.max(r, g, b);
-    const minC = Math.min(r, g, b);
-    // Colored pixel: channels differ by more than 25 (grayscale text has
-    // near-equal channels; our blue test image has R=60, G=120, B=200).
-    if (maxC - minC > 25) return true;
-  }
-  return false;
-}
-
-/**
- * Analyze a generated PDF with PDF.js. For each page:
- *   1. Scans the top-level operator list for direct image XObject operations.
- *   2. Recursively scans form XObjects for nested image operations.
- *   3. If no images found via operator list, renders the page to a canvas
- *      via @napi-rs/canvas and checks for colored pixels — this catches
- *      images that PDF.js cannot expose through operator lists, providing
- *      genuine page-level image verification.
+ * Analyze a generated PDF. Uses raw PDF byte parsing to find per-page
+ * image XObjects (the most reliable method for Chromium-generated PDFs
+ * where PDF.js does not expose nested form XObject operator lists).
+ * Uses PDF.js for page dimensions and text content.
  */
 async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
+  // Use raw PDF parsing for per-page image XObject detection.
+  const perPageImageNames = parsePageImageNamesFromPdf(buffer);
+
+  // Use PDF.js for page dimensions.
   const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   const task = pdfjs.getDocument({ data: new Uint8Array(buffer) });
   const doc = await task.promise;
@@ -293,14 +367,12 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
     const viewport = page.getViewport({ scale: 1 });
-    const ops = await page.getOperatorList();
 
-    // Collect image names from the top-level operator list AND recursively
-    // scan form XObjects.
-    const pageObjs = page.objs;
-    const imageNames = await collectImageNamesFromOps(ops, pdfjs, pageObjs);
-
+    // Image names come from the raw PDF parser (per-page resource tree).
+    const imageNames = perPageImageNames[i - 1] ?? [];
     let image: DecodedImage | null = null;
+
+    // Try to decode the image via PDF.js for width/height/data if available.
     if (imageNames.length > 0) {
       const name = imageNames[0];
       const objs = page.commonObjs.has(name) ? page.commonObjs : page.objs;
@@ -309,23 +381,6 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
         if (obj?.data && obj.width && obj.height) {
           image = { width: obj.width, height: obj.height, data: obj.data };
         }
-      }
-    }
-
-    // Canvas rendering fallback: if PDF.js found no image operations but
-    // the page may still carry an image (wrapped in a form XObject that
-    // PDF.js does not expose), render the page and check for colored pixels.
-    // This is genuine page-level verification: only pages where the image
-    // actually renders will show colored (non-grayscale) pixels.
-    if (imageNames.length === 0) {
-      const { createCanvas } = await import('@napi-rs/canvas');
-      const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvas: canvas as never, viewport: viewport as never }).promise;
-      if (canvasHasColoredPixels(canvas as unknown as { width: number; height: number; getContext: (type: string) => { getImageData: (x: number, y: number, w: number, h: number) => { data: Uint8ClampedArray } } | null })) {
-        imageNames.push('rendered-image-pixels');
       }
     }
 
