@@ -54,6 +54,10 @@ import {
   hasEditableSelection,
 } from '../../lib/documentEdit/editorCommands';
 
+// Document size cap, including base64 image payloads. Image byte/character
+// caps live in imageLimits.ts so they stay consistent with this cap.
+const MAX_MARKDOWN_CHARS = 4_000_000;
+
 const SAMPLE = `# Meeting notes
 
 A short **markdown** document to show how the PDF generator handles formatting —
