@@ -19,6 +19,7 @@
 import { test, expect } from './support/fixtures';
 import type { Page, Locator } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
@@ -209,12 +210,15 @@ if (typeof PromiseCtor.withResolvers !== 'function') {
  *
  * Chromium's print engine wraps images in form XObjects, and PDF.js does
  * not expose the nested operator lists. This parser works directly on the
- * raw PDF bytes:
+ * raw PDF bytes, handling compressed object streams (/ObjStm with
+ * /FlateDecode) that Chromium uses:
  *
  *   1. Extracts all indirect objects (obj N ... endobj).
- *   2. Resolves the page tree (root → /Pages → individual /Page objects).
- *   3. For each page, reads its /Resources → /XObject dictionary.
- *   4. For each XObject reference, resolves the object and checks /Subtype:
+ *   2. Finds and decompresses /ObjStm object streams (FlateDecode).
+ *   3. Parses objects from decompressed streams and adds them to objMap.
+ *   4. Resolves the page tree (root → /Pages → individual /Page objects).
+ *   5. For each page, reads its /Resources → /XObject dictionary.
+ *   6. For each XObject reference, resolves the object and checks /Subtype:
  *        - /Image → counts as an image on this page.
  *        - /Form → recursively scans the form's own /Resources for images.
  *
@@ -225,8 +229,7 @@ function parsePageImageNamesFromPdf(buffer: Buffer): string[][] {
   // Decode raw PDF bytes as latin1 (binary-safe string mapping).
   const raw = buffer.toString('latin1');
 
-  // Step 1: Extract all indirect objects.
-  // Pattern: "N G obj" ... "endobj" — capture object number N and body.
+  // Step 1: Extract all indirect objects from uncompressed "obj N ... endobj".
   const objMap = new Map<number, string>();
   const objRegex = /(\d+)\s+\d+\s+obj\b([\s\S]*?)endobj/g;
   let m: RegExpExecArray | null;
@@ -235,7 +238,63 @@ function parsePageImageNamesFromPdf(buffer: Buffer): string[][] {
     objMap.set(objNum, m[2]);
   }
 
-  // Step 2: Find the document root (Catalog) → /Pages reference.
+  // Step 2: Find and decompress /ObjStm object streams.
+  // Chromium compresses many objects into /ObjStm streams with /FlateDecode.
+  const objStmRegex = /(\d+)\s+\d+\s+obj\b([\s\S]*?)\/Type\s*\/ObjStm([\s\S]*?)endobj/g;
+  while ((m = objStmRegex.exec(raw)) !== null) {
+    const fullBody = m[2] + m[3];
+
+    // Find /Length and /Filter in the ObjStm header (before the stream data).
+    const lenMatch = fullBody.match(/\/Length\s+(\d+)/);
+    const filterMatch = fullBody.match(/\/Filter\s*\/(\w+)/);
+    if (!lenMatch) continue;
+
+    // Find the stream data: between "stream\n" and "endstream".
+    const streamStartMatch = fullBody.match(/stream\r?\n/);
+    if (!streamStartMatch) continue;
+    const streamDataStart = fullBody.indexOf('stream\r\n') >= 0
+      ? fullBody.indexOf('stream\r\n') + 8
+      : fullBody.indexOf('stream\n') + 7;
+    const streamDataEnd = fullBody.indexOf('endstream', streamDataStart);
+    if (streamDataEnd < 0) continue;
+
+    const streamData = Buffer.from(fullBody.slice(streamDataStart, streamDataEnd), 'latin1');
+
+    let decompressed: string;
+    try {
+      if (filterMatch && filterMatch[1] === 'FlateDecode') {
+        decompressed = inflateSync(streamData).toString('latin1');
+      } else {
+        decompressed = streamData.toString('latin1');
+      }
+    } catch {
+      continue; // Skip streams that fail to decompress.
+    }
+
+    // Parse objects from the decompressed ObjStm content.
+    // ObjStm format: "N first" followed by N pairs of (objnum, offset),
+    // then the actual object data at the specified offsets.
+    const objStmHeader = decompressed.match(/^(\d+)\s+(\d+)\s+/);
+    if (!objStmHeader) continue;
+    const numObjs = parseInt(objStmHeader[1], 10);
+    const firstOffset = parseInt(objStmHeader[2], 10);
+
+    // Parse the offset table (numObjs pairs of numbers).
+    const offsetPart = decompressed.slice(objStmHeader[0].length, firstOffset);
+    const offsets = offsetPart.trim().split(/\s+/).map(Number);
+
+    for (let i = 0; i < numObjs && i * 2 + 1 < offsets.length; i++) {
+      const objNum2 = offsets[i * 2];
+      const objOffset = offsets[i * 2 + 1];
+      const objEnd = i + 1 < numObjs ? firstOffset + offsets[(i + 1) * 2 + 1] : decompressed.length;
+      const objBody = decompressed.slice(firstOffset + objOffset, objEnd).trim();
+      if (objBody) {
+        objMap.set(objNum2, objBody);
+      }
+    }
+  }
+
+  // Step 3: Find the document root (Catalog) → /Pages reference.
   let pagesRootNum: number | null = null;
   const catalogRegex = /\/Type\s*\/Catalog([\s\S]*?)\/Pages\s+(\d+)\s+\d+\s+R/;
   const catalogMatch = raw.match(catalogRegex);
@@ -252,6 +311,19 @@ function parsePageImageNamesFromPdf(buffer: Buffer): string[][] {
       const before = raw.slice(0, pagesMatch.index!);
       const numMatch = before.match(/(\d+)\s+\d+\s+obj\s*$/);
       if (numMatch) pagesRootNum = parseInt(numMatch[1], 10);
+    }
+  }
+
+  // Also search decompressed objects for the Catalog.
+  if (pagesRootNum === null) {
+    for (const [, body] of objMap) {
+      if (/\/Type\s*\/Catalog/.test(body)) {
+        const pagesRef = body.match(/\/Pages\s+(\d+)\s+\d+\s+R/);
+        if (pagesRef) {
+          pagesRootNum = parseInt(pagesRef[1], 10);
+          break;
+        }
+      }
     }
   }
 
@@ -290,7 +362,7 @@ function parsePageImageNamesFromPdf(buffer: Buffer): string[][] {
     }
   }
 
-  // Step 3: For each page, find image XObjects in its resource tree.
+  // Step 4: For each page, find image XObjects in its resource tree.
   const perPageImages: string[][] = [];
 
   for (const pageNum of pageObjNums) {
