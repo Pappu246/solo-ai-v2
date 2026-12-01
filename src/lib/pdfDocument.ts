@@ -10,8 +10,8 @@ export interface PdfTemplate {
   font: PdfFont;
   /** Accent colour used for the title rule, headings and links. */
   accent: string;
-  /** Page orientation. */
-  orientation: 'portrait' | 'landscape';
+  /** Page orientation. Defaults to portrait when omitted. */
+  orientation?: 'portrait' | 'landscape';
   title?: string;
   subtitle?: string;
   footer?: string;

@@ -54,10 +54,6 @@ import {
   hasEditableSelection,
 } from '../../lib/documentEdit/editorCommands';
 
-// Document size cap, including base64 image payloads. Image byte/character
-// caps live in imageLimits.ts so they stay consistent with this cap.
-const MAX_MARKDOWN_CHARS = 4_000_000;
-
 const SAMPLE = `# Meeting notes
 
 A short **markdown** document to show how the PDF generator handles formatting —
@@ -118,7 +114,7 @@ export function PdfTool() {
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [margin, setMargin] = useState(16);
   const [font, setFont] = useState<PdfFont>('sans');
-  const [accent, setAccent] = useState(ACCENT_PRESETS[0].value);
+  const [accent, setAccent] = useState<string>(ACCENT_PRESETS[0].value);
   const [customAccent, setCustomAccent] = useState('');
   const [zoom, setZoom] = useState(1);
   const [preview, setPreview] = useState('');
@@ -204,12 +200,16 @@ export function PdfTool() {
 
   // Serialize the preview's edited DOM back to markdown. Debounced so
   // continuous typing produces one commit, and the caret is never disturbed.
+  // Read the full `.doc` element (title heading + body) so the title is not
+  // lost when the leading heading was stripped from the body as a duplicate
+  // of the derived title — otherwise editing the preview would drop the
+  // heading from the print source.
   const serializePreview = useCallback(() => {
     const win = iframeWin.current;
     if (!win) return;
-    const body = win.document.querySelector('.doc .body') as HTMLElement | null;
-    if (!body) return;
-    const markdown = htmlToMarkdown(body.innerHTML);
+    const docEl = win.document.querySelector('.doc') as HTMLElement | null;
+    if (!docEl) return;
+    const markdown = htmlToMarkdown(docEl.innerHTML);
     if (markdown === textRef.current) return;
     commitText(markdown, true);
   }, [commitText]);
@@ -527,11 +527,11 @@ export function PdfTool() {
       doc.addEventListener('click', onClick);
       doc.addEventListener('keydown', onKeyDown);
       handlers = [
-        ['input', onInput],
-        ['selectionchange', onSelectionChange],
-        ['pointerdown', onPointerDown],
-        ['click', onClick],
-        ['keydown', onKeyDown],
+        ['input', onInput as EventListener],
+        ['selectionchange', onSelectionChange as EventListener],
+        ['pointerdown', onPointerDown as EventListener],
+        ['click', onClick as EventListener],
+        ['keydown', onKeyDown as EventListener],
       ];
       cleanupDoc = doc;
     };
@@ -692,7 +692,7 @@ export function PdfTool() {
     withPreview((win) => { execIn(win, command, value); });
   };
 
-  const runStyle = (style: Partial<CSSStyleDeclaration>) => {
+  const runStyle = (style: Record<string, string>) => {
     withPreview((win, doc) => { applyInlineStyle(win, doc, style); });
   };
 
@@ -1161,6 +1161,10 @@ function TBtn({
     <button
       type="button"
       onClick={onClick}
+      // Prevent the mousedown from moving focus out of the contenteditable
+      // iframe, which would clear the user's selection before the toolbar
+      // command runs.
+      onMouseDown={(e) => { if (!disabled) e.preventDefault(); }}
       disabled={disabled}
       title={shortcut ? `${label} (${shortcut})` : label}
       aria-label={label}

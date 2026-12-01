@@ -51,15 +51,22 @@ function isImageElement(el: Element | null): el is HTMLImageElement {
 
 /** Find the block-level ancestor of a node (or the body). */
 export function blockAncestor(node: Node | null, root: Element): HTMLElement | null {
+  // Block tags that stop the walk up the DOM.
+  const isBlock = (el: HTMLElement) =>
+    ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'td', 'th'].includes(el.tagName.toLowerCase());
+
+  // Walk up from the start node to (and including) the common-ancestor
+  // root, returning the first block element found. Checking the root itself
+  // matters: when a selection lies entirely within a single block that is
+  // also the common ancestor, the start node may be that block or a text
+  // node inside it — either way the block must be found.
   let cur: Node | null = node;
-  while (cur && cur !== root) {
+  while (cur) {
     if (cur.nodeType === 1) {
       const el = cur as HTMLElement;
-      const tag = el.tagName.toLowerCase();
-      if (['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'td', 'th'].includes(tag)) {
-        return el;
-      }
+      if (isBlock(el)) return el;
     }
+    if (cur === root) break;
     cur = cur.parentNode;
   }
   return null;
@@ -106,7 +113,7 @@ export function clearSelection(win: Window): void {
  * span (color, highlight, font-family, font-size). execCommand cannot express
  * these, so a span with an inline style is inserted.
  */
-export function applyInlineStyle(win: Window, doc: Document, style: Partial<CSSStyleDeclaration>): boolean {
+export function applyInlineStyle(win: Window, doc: Document, style: Record<string, string>): boolean {
   const sel = win.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
   const range = sel.getRangeAt(0);
@@ -272,7 +279,7 @@ export function insertParagraphAfter(doc: Document, win: Window, count = 1): boo
  * properties (alignment, line-height, margins, indentation) that markdown
  * cannot express — the serializer carries them back as styled block tags.
  */
-export function applyBlockStyle(doc: Document, win: Window, style: Partial<CSSStyleDeclaration>): boolean {
+export function applyBlockStyle(_doc: Document, win: Window, style: Record<string, string>): boolean {
   const blocks = selectedBlocks(win);
   if (blocks.length === 0) return false;
   for (const block of blocks) {
@@ -309,12 +316,12 @@ export function insertTableAfter(doc: Document, win: Window, rows = 2, cols = 2)
 }
 
 /** Delete the current block(s) or the selected image. */
-export function deleteSelection(doc: Document, win: Window): boolean {
+export function deleteSelection(_doc: Document, win: Window): boolean {
   const sel = win.getSelection();
   if (!sel || sel.rangeCount === 0) return false;
   // Image selection: remove the image element.
   const startEl = sel.anchorNode?.nodeType === 1 ? (sel.anchorNode as HTMLElement) : null;
-  const img = startEl && startEl.querySelector
+  const img = startEl
     ? (startEl.closest('img') || (startEl.tagName === 'IMG' ? startEl : null))
     : null;
   if (img && img.tagName === 'IMG') {
