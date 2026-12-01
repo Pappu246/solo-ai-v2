@@ -248,6 +248,102 @@ describe('stripUnsafeHtmlElements', () => {
     expect(out).toContain('color: blue');
     expect(out).toContain('Styled');
   });
+
+  it('removes SVG-namespace elements (fix: DOMParser reinterpretation)', () => {
+    // DOMParser creates SVG elements in the SVG namespace. A <script> inside
+    // <svg> is NOT matched by querySelectorAll('script') because it is in the
+    // SVG namespace. The allow-list approach removes the entire <svg> element.
+    const html = '<p>Safe</p><svg><script>alert(1)</script></svg><p>More</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Safe');
+    expect(out).toContain('More');
+    expect(out).not.toContain('svg');
+    expect(out).not.toContain('script');
+    expect(out).not.toContain('alert');
+  });
+
+  it('removes MathML-namespace elements (fix: DOMParser reinterpretation)', () => {
+    const html = '<p>Safe</p><math><mtext><script>alert(1)</script></mtext></math><p>More</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Safe');
+    expect(out).toContain('More');
+    expect(out).not.toContain('math');
+    expect(out).not.toContain('script');
+    expect(out).not.toContain('alert');
+  });
+
+  it('removes elements not in the safe allow-list', () => {
+    const html = '<p>Keep</p><iframe src="javascript:alert(1)"></iframe><p>End</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Keep');
+    expect(out).toContain('End');
+    expect(out).not.toContain('iframe');
+  });
+
+  it('strips event handler attributes from safe elements', () => {
+    const html = '<p onclick="alert(1)" onmouseover="alert(2)">Safe</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('Safe');
+    expect(out).not.toContain('onclick');
+    expect(out).not.toContain('onmouseover');
+    expect(out).not.toContain('alert');
+  });
+
+  it('pre-strips on* attributes before DOMParser to avoid CSP violations', () => {
+    // DOMParser.parseFromString fires CSP `script-src-attr inline` violations
+    // while parsing markup that contains inline event handlers, even though
+    // the parsed document is inert. The function must strip on* attributes
+    // from the raw HTML string BEFORE handing it to DOMParser so the browser
+    // parser never sees them. This test guards against regressions where
+    // handlers are only removed from the DOM after parsing (too late).
+    const html = '<img src="x" onerror="alert(1)"><p onclick="alert(2)">Safe</p><svg onload="alert(3)"><circle/></svg>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).not.toContain('onerror');
+    expect(out).not.toContain('onclick');
+    expect(out).not.toContain('onload');
+    expect(out).not.toContain('alert');
+    // Safe content survives
+    expect(out).toContain('Safe');
+    // The img tag remains (safe element) but without the handler
+    expect(out).toContain('<img');
+  });
+
+  it('pre-strips on* attributes with single-quote and unquoted values', () => {
+    const html = "<div onclick='alert(1)' onload=alert(2)>Safe</div>";
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).not.toContain('onclick');
+    expect(out).not.toContain('onload');
+    expect(out).not.toContain('alert');
+    expect(out).toContain('Safe');
+  });
+
+  it('strips unsafe attributes not in the allow-list', () => {
+    const html = '<a href="https://example.com" data-evil="x" srcdoc="<script>">link</a>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('https://example.com');
+    expect(out).toContain('link');
+    expect(out).not.toContain('data-evil');
+    expect(out).not.toContain('srcdoc');
+  });
+
+  it('keeps safe attributes on safe elements', () => {
+    const html = '<a href="https://example.com" title="Link" class="cls">link</a>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).toContain('https://example.com');
+    expect(out).toContain('title="Link"');
+    expect(out).toContain('class="cls"');
+  });
+
+  it('removes unsafe elements with whitespace in tag names (fix: regex bypass)', () => {
+    // DOMParser handles malformed markup robustly; the allow-list ensures
+    // no unsafe element survives regardless of attribute values or whitespace.
+    const html = '<p>Safe</p><script  >alert(1)</script ><p>More</p>';
+    const out = stripUnsafeHtmlElements(html);
+    expect(out).not.toContain('script');
+    expect(out).not.toContain('alert');
+    expect(out).toContain('Safe');
+    expect(out).toContain('More');
+  });
 });
 
 describe('pdfUrlTransform', () => {

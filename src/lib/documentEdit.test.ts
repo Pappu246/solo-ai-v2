@@ -162,6 +162,33 @@ describe('htmlToMarkdown', () => {
     expect(md).toContain('| --- | :---: | ---: |');
   });
 
+  it('preserves backslashes literally in inline code (fix: CodeQL code-span)', () => {
+    // Backslashes inside a code span are literal — they must NOT be escaped.
+    // Escaping them would break the round-trip: \\ in a code span renders
+    // as two backslashes, not one.
+    const md = htmlToMarkdown('<p><code>a\\b</code></p>');
+    expect(md).toContain('`a\\b`');
+    expect(md).not.toContain('`a\\\\b`');
+  });
+
+  it('uses double-backtick delimiter for code with embedded backticks (fix: CodeQL)', () => {
+    // A code span containing a backtick must use double-backtick delimiters.
+    // Single-backtick with \\` is NOT a valid escape inside a code span.
+    const md = htmlToMarkdown('<p><code>a`b</code></p>');
+    expect(md).toContain('``a`b``');
+    expect(md).not.toContain('`a\\`b`');
+  });
+
+  it('pads double-backtick code spans that start or end with a backtick', () => {
+    // If content starts/ends with a backtick, pad with spaces so the
+    // double-backtick delimiter does not collide with the content.
+    const md1 = htmlToMarkdown('<p><code>`code`</code></p>');
+    expect(md1).toContain('`` `code` ``');
+
+    const md2 = htmlToMarkdown('<p><code>code`</code></p>');
+    expect(md2).toContain('`` code` ``');
+  });
+
   it('escapes backslashes in table cells (fix: security escaping)', () => {
     const md = htmlToMarkdown(
       '<table><tr><th>Path</th></tr><tr><td>C:\\temp\\file</td></tr></table>',

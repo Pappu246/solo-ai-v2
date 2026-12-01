@@ -328,25 +328,76 @@ export function stripClipboardFragmentMarkers(html: string): string {
 }
 
 /**
- * Remove unsafe HTML elements and their content using a real DOM parse.
+ * Sanitize untrusted HTML using a DOMParser allow-list approach.
  *
- * Regex-based stripping of `<script>`/`<style>` is fragile: it misses tags
- * with whitespace before `>` (e.g. `</script >`) and cannot reliably handle
- * nested or malformed markup. Parsing with DOMParser and removing elements
- * by tag name is robust: every `<script>`, `<style>`, `<meta>`, `<link>`,
- * `<form>`, `<input>`, `<button>`, `<select>`, `<textarea>`, `<option>`
- * element (including its content) is removed regardless of attribute values
- * or whitespace. This is the trust-boundary sanitization step; rehype-sanitize
- * runs afterwards as defense-in-depth.
+ * DOMParser with 'text/html' parses input through the browser's HTML parser,
+ * which can reinterpret markup: elements in foreign namespaces (SVG, MathML)
+ * are created in their own namespaces, and `querySelectorAll('script')` only
+ * matches HTML-namespace elements. A `<svg><script>` would therefore survive
+ * tag-based removal and be re-serialized via innerHTML — a reinterpretation
+ * bypass.
+ *
+ * This function uses an allow-list: only elements with known-safe tag names
+ * in the HTML namespace are kept. All other elements (including foreign-
+ * namespace elements) are removed. Event-handler attributes (on*) and
+ * attributes not in the safe allow-list are stripped. The output is
+ * deterministic and does not depend on DOMParser's parsing quirks.
+ *
+ * rehype-sanitize runs afterwards as defense-in-depth with its own schema.
  */
 export function stripUnsafeHtmlElements(html: string): string {
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  const REMOVE_TAGS = ['script', 'style', 'meta', 'link', 'form', 'input', 'button', 'select', 'textarea', 'option'];
-  for (const tag of REMOVE_TAGS) {
-    const els = doc.querySelectorAll(tag);
-    els.forEach(el => el.remove());
+  // Strip inline event-handler attributes (on*) from the raw HTML string
+  // BEFORE handing it to DOMParser. The browser's HTML parser fires CSP
+  // `script-src-attr inline` violations while parsing markup that contains
+  // inline handlers — even though the parsed document is inert and the
+  // allow-list below would remove the attributes anyway. Pre-stripping
+  // prevents the parser from ever seeing them. The allow-list sanitizer
+  // below still runs as defense-in-depth.
+  const withoutHandlers = html.replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  const doc = new DOMParser().parseFromString(withoutHandlers, 'text/html');
+
+  // Allow-list of safe HTML elements (aligned with rehype-sanitize default schema).
+  const SAFE_TAGS = new Set([
+    'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'cite', 'code',
+    'col', 'colgroup', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em',
+    'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr',
+    'i', 'img', 'li', 'ol', 'p', 'pre', 'q', 's', 'sup', 'sub',
+    'strong', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr',
+    'u', 'ul', 'span',
+  ]);
+
+  // Attributes that are safe to keep (style is handled by sanitizeHtmlStyles).
+  const SAFE_ATTRS = new Set([
+    'href', 'src', 'alt', 'title', 'colspan', 'rowspan', 'width', 'height',
+    'align', 'valign', 'class',
+  ]);
+
+  const body = doc.body;
+  const allEls = Array.from(body.querySelectorAll('*'));
+  for (const el of allEls) {
+    // Remove elements in foreign namespaces (SVG, MathML, etc.) — these
+    // are DOMParser reinterpretation vectors that tag-based removal misses.
+    if (el.namespaceURI && el.namespaceURI !== 'http://www.w3.org/1999/xhtml') {
+      el.remove();
+      continue;
+    }
+    // Remove elements not in the safe allow-list.
+    if (!SAFE_TAGS.has(el.tagName.toLowerCase())) {
+      el.remove();
+      continue;
+    }
+    // Strip unsafe attributes: event handlers (on*) and anything not in
+    // the safe allow-list. Style attributes are kept — sanitizeHtmlStyles
+    // validates their values separately.
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || !SAFE_ATTRS.has(name) && name !== 'style') {
+        el.removeAttribute(attr.name);
+      }
+    }
   }
-  return doc.body.innerHTML;
+
+  return body.innerHTML;
 }
 
 /**

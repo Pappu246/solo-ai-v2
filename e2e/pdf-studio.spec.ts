@@ -169,6 +169,41 @@ interface PdfAnalysis {
 }
 
 /**
+ * Polyfill `Promise.withResolvers` for Node 20 compatibility.
+ *
+ * `pdfjs-dist` v6 uses `Promise.withResolvers()`, which is available in
+ * Node 22+ but not in Node 20 (the CI Node version specified in
+ * .github/workflows/ci.yml). This polyfill is applied once at module load,
+ * before any pdfjs-dist import, and only if the native method is missing.
+ *
+ * The PromiseConstructor type from the ES2022 lib does not include
+ * withResolvers, so we access it through a typed interface to avoid
+ * TS2550 without changing the project's lib target.
+ */
+const PromiseCtor = Promise as unknown as {
+  withResolvers?: <T>() => {
+    promise: Promise<T>;
+    resolve: (value: T | PromiseLike<T>) => void;
+    reject: (reason?: unknown) => void;
+  };
+};
+if (typeof PromiseCtor.withResolvers !== 'function') {
+  PromiseCtor.withResolvers = function withResolvers<T>(): {
+    promise: Promise<T>;
+    resolve: (value: T | PromiseLike<T>) => void;
+    reject: (reason?: unknown) => void;
+  } {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+}
+
+/**
  * Analyze a generated PDF with PDF.js. Decodes each page's embedded image
  * to pixels (when the page carries one) for raster-level verification.
  */
@@ -347,10 +382,10 @@ async function gateFileReader(page: Page) {
   await page.addInitScript(() => {
     const proto = FileReader.prototype;
     const orig = proto.readAsDataURL;
-    proto.readAsDataURL = function (...args: unknown[]) {
-      orig.apply(this, args);
+    proto.readAsDataURL = function (this: FileReader, blob: Blob) {
+      orig.call(this, blob);
       const onload = this.onload;
-      this.onload = (e: Event) => {
+      this.onload = (e: ProgressEvent<FileReader>) => {
         const release = () => {
           if ((window as unknown as { __releaseRead?: boolean }).__releaseRead) {
             onload?.call(this, e);

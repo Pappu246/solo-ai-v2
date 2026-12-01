@@ -133,8 +133,24 @@ function inlineNode(node: Node): string {
       return inner ? `<sub>${inner}</sub>` : '';
     case 'mark':
       return inner ? `<mark>${inner}</mark>` : '';
-    case 'code':
-      return `\`${(el.textContent || '').replace(/`/g, '\\`')}\``;
+    case 'code': {
+      // CommonMark code-span escaping. Backslashes are literal inside a
+      // code span - they must NOT be escaped (escaping would break the
+      // round-trip: \ in a code span renders as two backslashes). Embedded
+      // backticks require a double-backtick delimiter; single-backtick
+      // delimiters with \` are NOT a valid escape inside a code span.
+      const codeText = el.textContent || '';
+      if (codeText.includes('`')) {
+        // Content contains a backtick: use double-backtick delimiter.
+        // Pad with spaces if the content starts/ends with a backtick so
+        // the delimiter does not collide with the content.
+        const padded = (codeText.startsWith('`') || codeText.endsWith('`'))
+          ? ` ${codeText} `
+          : codeText;
+        return `\`\`${padded}\`\``;
+      }
+      return `\`${codeText}\``;
+    }
     case 'br':
       // Markdown hard break: two trailing spaces + newline preserves the
       // line break through the markdown → render → serialize round-trip.
