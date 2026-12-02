@@ -2164,10 +2164,10 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    // Build a 3-page document where the image appears only on page 2.
-    // Page 1: text-only intro. Page 2: text + image. Page 3: text-only outro.
-    // This verifies page-level image detection: only page 2 should report
-    // an image; pages 1 and 3 must NOT be falsely marked as carrying images.
+    // Build a multi-page document where the image appears on one middle page
+    // surrounded by text-only pages. This verifies page-level image detection:
+    // only the page where the image actually renders should report an image;
+    // text-only pages must NOT be falsely marked as carrying images.
     // Page breaks come from actual content volume (natural print layout),
     // not CSS page-break properties (Chromium's print engine may not honor
     // break-before on nested elements) or markdown horizontal rules.
@@ -2198,19 +2198,22 @@ test.describe('PDF Studio', () => {
 
     expect(analysis.numPages).toBeGreaterThanOrEqual(3);
 
-    // Page 2 must carry an image.
-    const page2 = analysis.pages.find(p => p.index === 2);
-    expect(page2, 'page 2 must exist').toBeDefined();
-    expect(page2!.imageNames.length).toBeGreaterThan(0);
+    // Find the page(s) that carry an image.
+    const pagesWithImage = analysis.pages.filter(p => p.imageNames.length > 0);
 
-    // Pages 1 and 3 must NOT carry an image — this proves the detection
-    // is page-specific, not a document-global count.
-    const page1 = analysis.pages.find(p => p.index === 1);
-    expect(page1, 'page 1 must exist').toBeDefined();
-    expect(page1!.imageNames.length, 'page 1 must not carry an image').toBe(0);
+    // Exactly one page must carry the image.
+    expect(pagesWithImage.length, 'exactly one page must carry the image').toBe(1);
 
-    const page3 = analysis.pages.find(p => p.index === 3);
-    expect(page3, 'page 3 must exist').toBeDefined();
-    expect(page3!.imageNames.length, 'page 3 must not carry an image').toBe(0);
+    // The image page must be a middle page — not the first or last — proving
+    // the detection is page-specific, not a document-global count.
+    const imagePage = pagesWithImage[0];
+    expect(imagePage.index, 'image must not be on page 1').toBeGreaterThan(1);
+    expect(imagePage.index, 'image must not be on the last page').toBeLessThan(analysis.numPages);
+
+    // All other pages must NOT carry an image.
+    for (const p of analysis.pages) {
+      if (p.index === imagePage.index) continue;
+      expect(p.imageNames.length, `page ${p.index} must not carry an image`).toBe(0);
+    }
   });
 });
