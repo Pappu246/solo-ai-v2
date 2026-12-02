@@ -59,7 +59,8 @@ async function readHistory(page: Page): Promise<StoredEntry[]> {
 }
 
 test('authenticated YouTube Study generation, history persistence and reopen (production)', async ({ page }) => {
-  expect(EMAIL && PASSWORD, 'Missing SMOKE_USER_EMAIL / SMOKE_USER_PASSWORD GitHub Actions secrets for the dedicated smoke account').toBeTruthy();
+  // Booleans only: an assertion message must never be able to print a credential value.
+  expect(Boolean(EMAIL) && Boolean(PASSWORD), 'Missing SMOKE_USER_EMAIL / SMOKE_USER_PASSWORD GitHub Actions secrets for the dedicated smoke account').toBe(true);
   expect(FORBIDDEN.includes(EMAIL.toLowerCase()), 'SMOKE_USER_EMAIL is a forbidden (personal/owner) account').toBe(false);
   const videoId = videoIdOf(VIDEO_URL);
   const posts = trackStudyCalls(page);
