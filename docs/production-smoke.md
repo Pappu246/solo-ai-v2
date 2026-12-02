@@ -12,6 +12,7 @@ and is wired by `.github/workflows/production-smoke.yml`.
 | **DEPLOYMENT DETECTED** | A deployment or deployment workflow event was observed | GitHub `deployment_status` or `workflow_run` event |
 | **RUNTIME VERIFIED** | The public smoke gate passed against the configured live base URL | Green `Public production smoke` job |
 | **AUTHENTICATED SMOKE VERIFIED** | Authenticated image search returned usable thumbnails and the production proxy returned real image bytes | Green `Authenticated image-search + thumbnail smoke` job |
+| **STUDY GENERATION VERIFIED** | A real YouTube video produced a complete-coverage Study guide (transcript, notes, quiz, flashcards, synthesis) and the browser history entry survived a reload and reopened without new calls | Green `Authenticated Study production smoke` job (both its API and browser steps) |
 
 Report only the highest status supported by the recorded evidence. A skipped authenticated job is not a pass.
 
@@ -84,6 +85,47 @@ Set `SMOKE_REQUIRE_AUTH=true` for authenticated runs. The workflow already does 
 - A normal pull-request run does not execute the authenticated job. The public smoke job and the deterministic CI jobs are separate checks.
 
 No `PRODUCTION_SMOKE_ENABLED` variable is required by the current workflow.
+
+## Authenticated Study production smoke
+
+Job `Authenticated Study production smoke` in `.github/workflows/production-smoke.yml` verifies real Study generation in production — no mocks, no Deno unit tests, no service-role key, and JWT verification unchanged. It has two layers:
+
+1. **API layer** — `scripts/study-production-smoke.mjs` signs in the dedicated smoke account (Supabase Auth password grant + public publishable key; a fresh short-lived token kept in memory only), confirms unauthenticated `POST /functions/v1/study` still returns 401, then drives the real protocol-2 pipeline exactly like the browser client: `GET` health (protocol 2) → `transcript` (real YouTube caption extraction, full coverage, no omitted ranges) → `chunk` for **every** transcript part (notes, valid multiple-choice quiz, flashcards) → `synthesize` (overview / revision summary). Coverage is computed with the client's own rule and must be `complete`.
+2. **Browser layer** — `e2e/production/study.prod.ts` (config `playwright.production.config.ts`) signs in through the production login form, generates the guide in the deployed app, checks the complete-coverage badge, notes, an answerable quiz and flashcards, then verifies the entry is saved to Study history (browser `localStorage` key `solo-ai-study-packs` — history is client-side by design), survives a reload, and reopens with **zero** new Study requests.
+
+### Configuration
+
+| Name | Kind | Required | Purpose |
+| --- | --- | --- | --- |
+| `SMOKE_USER_EMAIL` | Actions secret | yes | Dedicated, non-personal smoke account (already used by the image smoke) |
+| `SMOKE_USER_PASSWORD` | Actions secret | yes | Its password |
+| `SMOKE_FORBIDDEN_EMAILS` | Actions secret | optional | Comma-separated accounts (e.g. the owner) the smoke must refuse to use |
+| `study_video_url` | dispatch input | optional | Short public YouTube video with captions; default `dQw4w9WgXcQ` |
+
+The smoke account must be approved by the access gate (listing it in the Edge Function secret `APPROVED_EMAILS` is the intended mechanism). `SMOKE_JWT` is intentionally **not** accepted by the Study smoke: a pasted token cannot be proven fresh or tied to the dedicated account. Missing secrets fail the job with the exact secret names; authentication is never skipped.
+
+### Security and cost controls
+
+- Credentials only come from GitHub Actions secrets; the token is masked (`::add-mask::`) and every logged line is redacted (tokens, bearer headers, emails, password).
+- Playwright traces, screenshots and video are disabled in the production config so the typed password, Authorization headers and email are never recorded.
+- Per-request timeouts (60 s transcript, 150 s generation), bounded retries (≤2 transient, ≤3 `rate_limited` waits honouring `retry_after` ≤60 s), a hard model-call budget (`3 × maxChunks + 3`), a chunk cap (`SMOKE_STUDY_MAX_CHUNKS=4`, the run fails rather than generating a long video), no automatic job retry, and a concurrency group so two runs never overlap.
+- Isolation: a fresh browser context per run; the only server-side writes are the smoke account's own usage counters. Nothing is deleted.
+- Every result is emitted as a GitHub annotation, so it can be audited through the API even where raw logs are unavailable. Any failed check exits nonzero.
+
+### When it runs
+
+- **Manual:** Actions → Production Smoke Gates → Run workflow → enable **Run the authenticated Study production smoke**.
+- **After a production Study deploy:** automatically after a successful *manual* (`workflow_dispatch`) run of `Deploy Supabase Study Function` on `main`. Validation-only push/PR runs of that workflow do not trigger it.
+- Never on pull requests or on every frontend deployment (each run spends a few model calls).
+
+### Local run
+
+```bash
+SMOKE_USER_EMAIL=… SMOKE_USER_PASSWORD=… \
+SMOKE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_… \
+node scripts/study-production-smoke.mjs
+npx playwright test -c playwright.production.config.ts
+```
 
 ## CI merge gates
 

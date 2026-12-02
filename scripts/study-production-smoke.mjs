@@ -148,6 +148,8 @@ async function signIn() {
       return false;
     }
     accessToken = data.access_token;
+    // Defence in depth: tell the runner to mask the runtime token should anything ever echo it.
+    if (inCi) console.log(`::add-mask::${accessToken}`);
     const expiresIn = Number(data.expires_in);
     const sameUser = typeof data?.user?.email === "string" && data.user.email.toLowerCase() === email.toLowerCase();
     record(

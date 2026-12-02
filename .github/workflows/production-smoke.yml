@@ -8,11 +8,21 @@ on:
         required: false
         default: false
         type: boolean
+      run_study:
+        description: "Run the authenticated Study production smoke (real YouTube generation; spends a few model calls)"
+        required: false
+        default: false
+        type: boolean
+      study_video_url:
+        description: "Optional public YouTube URL with captions for the Study smoke (short video; default is a stable public video)"
+        required: false
+        default: ""
+        type: string
   deployment_status:
   pull_request:
     branches: [main]
   workflow_run:
-    workflows: ["Deploy Supabase AI Functions"]
+    workflows: ["Deploy Supabase AI Functions", "Deploy Supabase Study Function"]
     types: [completed]
 
 permissions:
@@ -70,3 +80,77 @@ jobs:
         # false alarms; a real regression fails both attempts.
         run: |
           node scripts/production-smoke.mjs || { echo "Attempt 1 failed; retrying in 60s"; sleep 60; node scripts/production-smoke.mjs; }
+
+  authenticated-study-smoke:
+    name: Authenticated Study production smoke
+    # Real model spend, so it never runs on pull requests or on every deploy:
+    #  - manual runs with run_study=true, and
+    #  - automatically after a real production Study deploy (the deploy job only
+    #    runs on a manual workflow_dispatch of "Deploy Supabase Study Function" on main;
+    #    push/PR runs of that workflow are validation-only and are excluded here).
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_study == true) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Deploy Supabase Study Function' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    # Never run two Study smokes at once (shared smoke account usage budget).
+    concurrency:
+      group: authenticated-study-smoke
+      cancel-in-progress: false
+    env:
+      SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://solo-ai-v2-mu.vercel.app' }}
+      SMOKE_SUPABASE_URL: ${{ secrets.SMOKE_SUPABASE_URL || 'https://vqbzyutqgjbfdwxjkplq.supabase.co' }}
+      # Dedicated, non-personal smoke account (GitHub Actions secrets; never hard-coded).
+      # SMOKE_JWT is deliberately not used: the run signs in for a fresh short-lived token.
+      SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
+      SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
+      # Optional guard: comma-separated accounts (e.g. the owner) that must never be used.
+      SMOKE_FORBIDDEN_EMAILS: ${{ secrets.SMOKE_FORBIDDEN_EMAILS }}
+      # Public client key (not a service-role key); used only to sign in as the smoke user.
+      SMOKE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_CGJc_QEGr-DBNIR7hjJI_w_vj_NmxlA
+      # Passed via env (never interpolated into shell) so a dispatch input cannot inject commands.
+      SMOKE_STUDY_VIDEO_URL: ${{ inputs.study_video_url || 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }}
+      SMOKE_STUDY_MAX_CHUNKS: "4"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with: { node-version: 20, cache: npm }
+
+      - name: Check smoke configuration (secret names only)
+        run: |
+          missing=""
+          [ -n "$SMOKE_USER_EMAIL" ] || missing="$missing SMOKE_USER_EMAIL"
+          [ -n "$SMOKE_USER_PASSWORD" ] || missing="$missing SMOKE_USER_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error title=Study smoke: configuration::Missing GitHub Actions secret(s):$missing (dedicated smoke account). Authentication is never skipped or weakened."
+            exit 1
+          fi
+          echo "Smoke account secrets are configured (values not printed)."
+
+      - name: Study API smoke (real transcript, notes, quiz, flashcards, coverage, synthesis)
+        run: node scripts/study-production-smoke.mjs
+
+      - name: Install Playwright Chromium
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Study browser smoke (production login, generation, history persistence + reopen)
+        id: browser
+        env:
+          CI: "true"
+          STUDY_SMOKE_SUMMARY_FILE: ${{ runner.temp }}/study-browser-summary.txt
+        run: npx playwright test -c playwright.production.config.ts
+
+      - name: Report Study browser smoke result
+        if: always()
+        env:
+          SUMMARY_FILE: ${{ runner.temp }}/study-browser-summary.txt
+          BROWSER_OUTCOME: ${{ steps.browser.outcome }}
+        run: |
+          if [ "$BROWSER_OUTCOME" = "success" ] && [ -s "$SUMMARY_FILE" ]; then
+            echo "::notice title=Study smoke: browser flow::PASS — $(cat "$SUMMARY_FILE")"
+          else
+            echo "::error title=Study smoke: browser flow::FAIL or not run (outcome=${BROWSER_OUTCOME:-skipped}) — see the Playwright output above."
+          fi
