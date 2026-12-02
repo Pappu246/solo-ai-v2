@@ -229,11 +229,12 @@ export const FATAL_CODES = new Set(["unauthorized", "access_pending", "access_bl
 export const PROVIDER_ATTEMPTS_PER_REQUEST = 3;
 
 /**
- * Job-wide budget of model-spending Study requests (chunk + synthesize), shared by the
- * API smoke and the browser smoke: one full pass each plus a small shared retry pool.
+ * Job-wide budget of model-spending Study requests (chunk + synthesize). The job generates
+ * the guide ONCE (in the browser layer; the API layer is zero-spend by default): one full
+ * pass (every chunk + synthesis) plus a small retry allowance.
  */
 export function defaultJobBudget(maxChunks) {
-  return 2 * (maxChunks + 1) + 4;
+  return maxChunks + 1 + 4;
 }
 
 /**

@@ -117,11 +117,14 @@ test("isValidQuizQuestion rejects case-insensitive duplicate options like the se
   assert.equal(isValidQuizQuestion({ question: "Q", options: ["a", "b", "c", "d", "e", "f", "g"], answerIndex: 0 }), false);
 });
 
-test("job-wide generation budget leaves the browser layer a full pass", () => {
+test("job-wide generation budget covers exactly one generation plus a small retry allowance", () => {
   const job = defaultJobBudget(4);
-  assert.equal(job, 14);
-  const apiLayerMax = Math.min(4 + 1 + 2, Math.floor(job / 2));
-  assert.ok(remainingBudget(job, { generationRequests: apiLayerMax }) >= 4 + 1);
+  assert.equal(job, 9);
+  // CI: the API layer is zero-spend, so the browser layer gets the whole budget (≥ one full pass).
+  assert.equal(remainingBudget(job, { generationRequests: 0 }), 9);
+  assert.ok(remainingBudget(job, { generationRequests: 0 }) >= 4 + 1);
+  // Never enough for two full passes of the maximum-size video.
+  assert.ok(job < 2 * (4 + 1));
   assert.equal(remainingBudget(job, { generationRequests: 20 }), 0);
   // A missing/corrupt usage record is treated as fully spent (fail closed).
   assert.equal(remainingBudget(job, null), 0);

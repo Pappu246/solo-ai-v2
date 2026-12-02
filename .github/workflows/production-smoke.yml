@@ -105,9 +105,9 @@ jobs:
       # Public client key (not a service-role key); used only to sign in as the smoke user.
       SMOKE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_CGJc_QEGr-DBNIR7hjJI_w_vj_NmxlA
       SMOKE_STUDY_MAX_CHUNKS: "4"
-      # Job-wide cap on model-spending Study requests, shared by the API and browser layers
-      # (each request can make up to 3 provider attempts server-side).
-      SMOKE_STUDY_JOB_BUDGET: "14"
+      # Job-wide cap on model-spending Study requests (each can make up to 3 provider attempts
+      # server-side). The guide is generated ONCE, in the browser step; the API step is zero-spend.
+      SMOKE_STUDY_JOB_BUDGET: "9"
     steps:
       - uses: actions/checkout@v7
 
@@ -140,7 +140,7 @@ jobs:
           echo "SMOKE_STUDY_VIDEO_URL=$canonical" >> "$GITHUB_ENV"
           echo "Video id validated: ${canonical##*=}"
 
-      - name: Study API smoke (real transcript, notes, quiz, flashcards, coverage, synthesis)
+      - name: Study API smoke (auth boundary, dedicated login, protocol, real transcript extraction — no model spend)
         env:
           STUDY_SMOKE_USAGE_FILE: ${{ runner.temp }}/study-smoke-usage.json
           # Dedicated, non-personal smoke account (GitHub Actions secrets; step-scoped).
@@ -156,7 +156,7 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
 
-      - name: Study browser smoke (production login, generation, history persistence + reopen)
+      - name: Study browser smoke (the single real generation — notes, quiz, flashcards, coverage, history + reopen)
         id: browser
         env:
           CI: "true"

@@ -11,12 +11,15 @@
  *      public publishable key) → short-lived access token, held in memory only
  *   2. GET  /functions/v1/study                       → protocol 2
  *   3. POST { action: "transcript", url }             → real YouTube caption extraction
- *   4. POST { action: "chunk" } for EVERY chunk       → notes + quiz + flashcards
- *   5. POST { action: "synthesize", outline }         → overview / revision summary
- *   6. coverage computed with the client's rules      → must be "complete"
+ *   4. POST { action: "chunk" } for EVERY chunk       → notes + quiz + flashcards   (opt-in)
+ *   5. POST { action: "synthesize", outline }         → overview / revision summary (opt-in)
+ *   6. coverage computed with the client's rules      → must be "complete"           (opt-in)
  *
- * History persistence is browser-local (localStorage) and is therefore verified by
- * the Playwright production spec (e2e/production/study.prod.ts), not here.
+ * Steps 1–3 spend no model calls. In CI the guide is generated exactly ONCE — by the
+ * Playwright production spec (e2e/production/study.prod.ts), which also verifies notes,
+ * quiz, flashcards, coverage and the browser-local (localStorage) history. Steps 4–6 run
+ * only with SMOKE_STUDY_API_GENERATE=true (local backend diagnosis), so a CI job never
+ * pays for two generations.
  *
  * Required env (GitHub Actions secrets — never hard-coded):
  *   SMOKE_USER_EMAIL, SMOKE_USER_PASSWORD   dedicated non-personal smoke account
@@ -28,6 +31,7 @@
  *   SMOKE_STUDY_MAX_CHUNKS  cost cap: refuse to generate more parts than this (default 4)
  *   SMOKE_FORBIDDEN_EMAILS  comma-separated accounts that must never be used (e.g. the owner)
  *   SMOKE_STUDY_JOB_BUDGET  job-wide cap on model-spending requests (API + browser layers)
+ *   SMOKE_STUDY_API_GENERATE  "true" to also generate here (diagnosis; off in CI)
  *   STUDY_SMOKE_USAGE_FILE  where to record this layer's usage + canonical URL for the browser layer
  *
  * SMOKE_JWT is intentionally NOT accepted: a long-lived pasted token cannot be
@@ -60,13 +64,14 @@ const inCi = Boolean(process.env.GITHUB_ACTIONS);
 // usage is reported as requests × that factor.
 const jobBudget = maxChunks === null ? null
   : parseBoundedInt(env("SMOKE_STUDY_JOB_BUDGET"), { min: 2, max: 40, fallback: defaultJobBudget(maxChunks) });
-// This layer: one pass (every chunk + synthesis) plus a shared pool of 2 retries — never more
-// than half the job budget, so the browser layer always keeps its own full pass.
+// Generation in this layer is opt-in. When off (the CI default) its budget is zero, so the
+// whole job budget is left for the single browser-layer generation.
+const apiGenerate = env("SMOKE_STUDY_API_GENERATE") === "true";
 const SHARED_GENERATION_RETRIES = 2;
-// Zero when the configuration is invalid, so no generation request can ever be sent.
-const generationBudget = maxChunks === null || jobBudget === null
+// Zero when disabled or when the configuration is invalid: no generation request can be sent.
+const generationBudget = !apiGenerate || maxChunks === null || jobBudget === null
   ? 0
-  : Math.min(maxChunks + 1 + SHARED_GENERATION_RETRIES, Math.floor(jobBudget / 2));
+  : Math.min(maxChunks + 1 + SHARED_GENERATION_RETRIES, jobBudget);
 let generationRequests = 0;
 let generationRetriesLeft = SHARED_GENERATION_RETRIES;
 const usageFile = env("STUDY_SMOKE_USAGE_FILE");
@@ -252,6 +257,11 @@ async function run() {
   const tv = validateTranscriptPlan(plan, { expectedVideoId, maxChunks });
   record("transcript extraction", tv.ok, tv.detail);
   if (!tv.ok) return;
+
+  if (!apiGenerate) {
+    console.log("[INFO] API-layer generation is off (CI default): notes/quiz/flashcards/coverage are generated once and verified by the browser layer.");
+    return;
+  }
 
   // 4. Notes / quiz / flashcards for EVERY transcript part (sequential — free models are rate limited).
   const states = [];

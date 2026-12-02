@@ -90,8 +90,17 @@ No `PRODUCTION_SMOKE_ENABLED` variable is required by the current workflow.
 
 Job `Authenticated Study production smoke` in `.github/workflows/production-smoke.yml` verifies real Study generation in production — no mocks, no Deno unit tests, no service-role key, and JWT verification unchanged. It has two layers:
 
-1. **API layer** — `scripts/study-production-smoke.mjs` signs in the dedicated smoke account (Supabase Auth password grant + public publishable key; a fresh short-lived token kept in memory only), confirms unauthenticated `POST /functions/v1/study` still returns 401, then drives the real protocol-2 pipeline exactly like the browser client: `GET` health (protocol 2) → `transcript` (real YouTube caption extraction, full coverage, no omitted ranges) → `chunk` for **every** transcript part (notes, valid multiple-choice quiz, flashcards) → `synthesize` (overview / revision summary). Coverage is computed with the client's own rule and must be `complete`.
-2. **Browser layer** — `e2e/production/study.prod.ts` (config `playwright.production.config.ts`) signs in through the production login form, generates the guide in the deployed app, checks the complete-coverage badge, notes, an answerable quiz and flashcards, then verifies the entry is saved to Study history (browser `localStorage` key `solo-ai-study-packs` — history is client-side by design), survives a reload, and reopens with **zero** new Study requests.
+1. **API layer (zero model spend)**: `scripts/study-production-smoke.mjs`.
+   - Confirms an unauthenticated `POST /functions/v1/study` still returns 401.
+   - Signs in the dedicated smoke account (Supabase Auth password grant + public publishable key; a fresh short-lived token kept in memory only).
+   - Checks `GET` health returns protocol 2.
+   - Validates real YouTube caption extraction via `transcript` against the server contract: full coverage, chunk ownership adds up, no omitted ranges, chunk cap.
+   - With `SMOKE_STUDY_API_GENERATE=true` (local backend diagnosis only, off in CI) it also generates every chunk and the synthesis and checks coverage.
+2. **Browser layer (the job's single real generation)**: `e2e/production/study.prod.ts` (config `playwright.production.config.ts`).
+   - Signs in through the production login form and generates the guide in the deployed app.
+   - Checks that every transcript part produced notes and the synthesis succeeded.
+   - Checks the complete-coverage badge, notes, an answerable quiz and flashcards. Every saved quiz question and flashcard is validated with the same contract validators as the API layer (unique options, answer index in range).
+   - Verifies the entry is saved to Study history (browser `localStorage` key `solo-ai-study-packs`; history is client-side by design), survives a reload, and reopens with **zero** new Study requests.
 
 ### Configuration
 
@@ -109,7 +118,7 @@ The smoke account must be approved by the access gate (listing it in the Edge Fu
 - Credentials only come from GitHub Actions secrets; the token is masked (`::add-mask::`) and every logged line is redacted (tokens, bearer headers, emails, password).
 - Playwright traces, screenshots and video are disabled in the production config so the typed password, Authorization headers and email are never recorded.
 - Per-request timeouts (60 s transcript, 150 s generation) and bounded retries: transcript ≤2 transient retries; model-spending calls ≤1 retry each, drawn from a shared pool of 2, because the server already falls back across up to 3 models inside one request; ≤3 `rate_limited` waits honouring `retry_after` ≤60 s.
-- **Job-wide generation budget** (`SMOKE_STUDY_JOB_BUDGET=14` model-spending requests, i.e. ≤42 worst-case provider attempts). It is shared by both layers: the API layer may use at most `min(maxChunks + 3, budget / 2)` and records its usage. The browser layer gets only the remainder, enforced by intercepting Study POSTs. Allowed requests pass through unchanged to the real backend; any request over budget is aborted and the test fails. A missing usage record counts as fully spent (fail closed).
+- **One generation per job, under a job-wide budget** (`SMOKE_STUDY_JOB_BUDGET=9` model-spending requests = one full pass of the largest allowed video + 4 retries, i.e. ≤27 worst-case provider attempts). The API layer is zero-spend and records its usage (0). The browser layer gets the remainder, enforced by intercepting Study POSTs, so in-app retries are inside the cap too. Allowed requests pass through unchanged to the real backend; any request over budget is aborted and the test fails. A missing usage record counts as fully spent (fail closed), and malformed caps are configuration failures with a zero budget.
 - A chunk cap (`SMOKE_STUDY_MAX_CHUNKS=4`): the run fails rather than generating a long video. No automatic job retry, and a concurrency group so two runs never overlap.
 - The `study_video_url` input is confined to the validation step. It is parsed with an exact port of the server's `parseVideoId`, and only the canonical `https://www.youtube.com/watch?v=<id>` is exported, sent and logged. Userinfo, tokens and newline-injected workflow commands in the input therefore never reach requests or logs. (GitHub still shows that one step's env header, so dispatch a plain public link.)
 - Isolation: a fresh browser context per run; the only server-side writes are the smoke account's own usage counters. Nothing is deleted.

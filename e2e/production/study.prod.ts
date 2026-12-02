@@ -3,7 +3,8 @@
  *
  * Signs in through the production login form with the dedicated smoke account,
  * generates a Study guide from a real public YouTube video through the deployed
- * frontend + `study` Edge Function, then proves:
+ * frontend + `study` Edge Function — the job's ONLY generation (the API layer is
+ * zero-spend in CI) — then proves:
  *   transcript extraction → notes → quiz → flashcards → complete coverage →
  *   history persisted (localStorage) → survives reload → reopens without any
  *   new model call.
@@ -152,6 +153,10 @@ test('authenticated YouTube Study generation, history persistence and reopen (pr
     await expect(page.getByTestId('study-coverage')).toContainText('Complete coverage');
     const chunkCalls = posts.filter((p) => p.action === 'chunk');
     expect(chunkCalls.length, 'one chunk call per transcript part').toBeGreaterThan(0);
+    // This is the job's only generation: every transcript part must have produced notes.
+    const stored = (await readHistory(page)).find((e) => e.videoId === videoId);
+    expect(stored?.coverage.processedChunks, 'all parts processed').toBe(stored?.coverage.totalChunks);
+    expect(chunkCalls.filter((p) => p.status === 200).length, 'successful chunk generations ≥ parts').toBeGreaterThanOrEqual(stored?.coverage.totalChunks ?? 1);
     expect(posts.some((p) => p.action === 'synthesize' && p.status === 200), 'synthesis call succeeded').toBe(true);
   });
 
