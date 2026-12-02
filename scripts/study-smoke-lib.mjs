@@ -236,6 +236,19 @@ export function defaultJobBudget(maxChunks) {
   return 2 * (maxChunks + 1) + 4;
 }
 
+/**
+ * Parse an integer setting strictly. Unset/empty → `fallback`; anything else must be an
+ * integer within [min, max] or the result is null (callers fail closed — a malformed
+ * value must never silently disable a cost cap, e.g. via NaN comparisons).
+ */
+export function parseBoundedInt(raw, { min, max, fallback }) {
+  const text = typeof raw === "string" ? raw.trim() : raw == null ? "" : String(raw);
+  if (text === "") return fallback;
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+}
+
 /** Remaining job budget after the API layer, from its usage record (never negative). */
 export function remainingBudget(jobBudget, usage) {
   const used = Number.isInteger(usage?.generationRequests) && usage.generationRequests >= 0 ? usage.generationRequests : jobBudget;

@@ -100,12 +100,8 @@ jobs:
     env:
       SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL || 'https://solo-ai-v2-mu.vercel.app' }}
       SMOKE_SUPABASE_URL: ${{ secrets.SMOKE_SUPABASE_URL || 'https://vqbzyutqgjbfdwxjkplq.supabase.co' }}
-      # Dedicated, non-personal smoke account (GitHub Actions secrets; never hard-coded).
-      # SMOKE_JWT is deliberately not used: the run signs in for a fresh short-lived token.
-      SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
-      SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
-      # Optional guard: comma-separated accounts (e.g. the owner) that must never be used.
-      SMOKE_FORBIDDEN_EMAILS: ${{ secrets.SMOKE_FORBIDDEN_EMAILS }}
+      # Smoke-account secrets are deliberately NOT job-level: they are scoped to the three
+      # steps that need them, so `npm ci` (dependency lifecycle scripts) never sees them.
       # Public client key (not a service-role key); used only to sign in as the smoke user.
       SMOKE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_CGJc_QEGr-DBNIR7hjJI_w_vj_NmxlA
       SMOKE_STUDY_MAX_CHUNKS: "4"
@@ -123,6 +119,9 @@ jobs:
           # The raw dispatch input is confined to this step (passed via env, never interpolated
           # into shell). Only the canonical URL rebuilt from a validated 11-char id is exported.
           STUDY_VIDEO_INPUT: ${{ inputs.study_video_url }}
+          # Presence check only (values never printed).
+          SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
+          SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
         run: |
           missing=""
           [ -n "$SMOKE_USER_EMAIL" ] || missing="$missing SMOKE_USER_EMAIL"
@@ -144,9 +143,15 @@ jobs:
       - name: Study API smoke (real transcript, notes, quiz, flashcards, coverage, synthesis)
         env:
           STUDY_SMOKE_USAGE_FILE: ${{ runner.temp }}/study-smoke-usage.json
+          # Dedicated, non-personal smoke account (GitHub Actions secrets; step-scoped).
+          SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
+          SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
+          SMOKE_FORBIDDEN_EMAILS: ${{ secrets.SMOKE_FORBIDDEN_EMAILS }}
+        # Dependency-free script: runs before `npm ci`, so no installed package code is loaded.
         run: node scripts/study-production-smoke.mjs
 
       - name: Install Playwright Chromium
+        # No credentials in this step's environment (lifecycle scripts run here).
         run: |
           npm ci
           npx playwright install --with-deps chromium
@@ -158,6 +163,10 @@ jobs:
           STUDY_SMOKE_SUMMARY_FILE: ${{ runner.temp }}/study-browser-summary.txt
           # Remaining job-wide budget + validated URL recorded by the API step.
           STUDY_SMOKE_USAGE_FILE: ${{ runner.temp }}/study-smoke-usage.json
+          # Dedicated, non-personal smoke account (GitHub Actions secrets; step-scoped).
+          SMOKE_USER_EMAIL: ${{ secrets.SMOKE_USER_EMAIL }}
+          SMOKE_USER_PASSWORD: ${{ secrets.SMOKE_USER_PASSWORD }}
+          SMOKE_FORBIDDEN_EMAILS: ${{ secrets.SMOKE_FORBIDDEN_EMAILS }}
         run: npx playwright test -c playwright.production.config.ts
 
       - name: Report Study browser smoke result

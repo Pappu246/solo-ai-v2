@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  annotation, buildOutline, canonicalVideoUrl, computeCoverage, defaultJobBudget, isValidQuizQuestion, redact,
+  annotation, buildOutline, canonicalVideoUrl, computeCoverage, defaultJobBudget, isValidQuizQuestion, parseBoundedInt, redact,
   remainingBudget, retryDecision, validateChunkResponse, validateHealth, validateSynthesis, validateTranscriptPlan,
   videoIdFromUrl,
 } from "./study-smoke-lib.mjs";
@@ -163,4 +163,14 @@ test("retryDecision is bounded and never retries fatal errors", () => {
   assert.equal(retryDecision({ status: 503, body: { code: "model_busy", retryable: true }, attempt: 2, rateWaits: 0 }).retry, false);
   assert.equal(retryDecision({ status: 400, body: { code: "invalid_request" }, attempt: 0, rateWaits: 0 }).retry, false);
   assert.equal(retryDecision({ status: 0, body: { code: "network", retryable: true }, attempt: 0, rateWaits: 0 }).retry, true);
+});
+
+test("parseBoundedInt fails closed on malformed cost caps (no NaN can disable a cap)", () => {
+  const opts = { min: 1, max: 8, fallback: 4 };
+  assert.equal(parseBoundedInt(undefined, opts), 4);
+  assert.equal(parseBoundedInt("", opts), 4);
+  assert.equal(parseBoundedInt(" 3 ", opts), 3);
+  for (const bad of ["abc", "NaN", "4.5", "-1", "0", "9", "1e3", "Infinity", "0x4"]) {
+    assert.equal(parseBoundedInt(bad, opts), null, bad);
+  }
 });

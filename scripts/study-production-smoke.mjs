@@ -36,7 +36,7 @@
 import { writeFileSync } from "node:fs";
 import {
   FATAL_CODES, PROVIDER_ATTEMPTS_PER_REQUEST, annotation, buildOutline, canonicalVideoUrl, computeCoverage,
-  defaultJobBudget, redact, retryDecision, validateChunkResponse, validateHealth, validateSynthesis,
+  defaultJobBudget, parseBoundedInt, redact, retryDecision, validateChunkResponse, validateHealth, validateSynthesis,
   validateTranscriptPlan, videoIdFromUrl,
 } from "./study-smoke-lib.mjs";
 
@@ -50,18 +50,23 @@ const publishableKey = env("SMOKE_SUPABASE_PUBLISHABLE_KEY");
 // The raw input is only parsed — never logged or sent. Requests use the canonical URL.
 const rawVideoInput = env("SMOKE_STUDY_VIDEO_URL") || DEFAULT_VIDEO;
 const language = env("SMOKE_STUDY_LANGUAGE") || "English";
-const maxChunks = Math.max(1, Math.min(8, Number(env("SMOKE_STUDY_MAX_CHUNKS") || 4)));
+// Strictly parsed: a malformed value is a configuration failure, never a disabled cap.
+const maxChunks = parseBoundedInt(env("SMOKE_STUDY_MAX_CHUNKS"), { min: 1, max: 8, fallback: 4 });
 const forbidden = env("SMOKE_FORBIDDEN_EMAILS").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
 const inCi = Boolean(process.env.GITHUB_ACTIONS);
 
 // Budgets count model-spending requests (chunk + synthesize). Each can make up to
 // PROVIDER_ATTEMPTS_PER_REQUEST provider attempts server-side, so worst-case provider
 // usage is reported as requests × that factor.
-const jobBudget = Math.max(2, Number(env("SMOKE_STUDY_JOB_BUDGET")) || defaultJobBudget(maxChunks));
+const jobBudget = maxChunks === null ? null
+  : parseBoundedInt(env("SMOKE_STUDY_JOB_BUDGET"), { min: 2, max: 40, fallback: defaultJobBudget(maxChunks) });
 // This layer: one pass (every chunk + synthesis) plus a shared pool of 2 retries — never more
 // than half the job budget, so the browser layer always keeps its own full pass.
 const SHARED_GENERATION_RETRIES = 2;
-const generationBudget = Math.min(maxChunks + 1 + SHARED_GENERATION_RETRIES, Math.floor(jobBudget / 2));
+// Zero when the configuration is invalid, so no generation request can ever be sent.
+const generationBudget = maxChunks === null || jobBudget === null
+  ? 0
+  : Math.min(maxChunks + 1 + SHARED_GENERATION_RETRIES, Math.floor(jobBudget / 2));
 let generationRequests = 0;
 let generationRetriesLeft = SHARED_GENERATION_RETRIES;
 const usageFile = env("STUDY_SMOKE_USAGE_FILE");
@@ -192,6 +197,10 @@ async function run() {
   console.log("Solo AI authenticated Study production smoke");
   console.log(`Backend: ${studyUrl}`);
 
+  if (maxChunks === null || jobBudget === null) {
+    record("smoke configuration", false, "SMOKE_STUDY_MAX_CHUNKS must be an integer 1–8 and SMOKE_STUDY_JOB_BUDGET an integer 2–40; refusing to run with a disabled cost cap.");
+    return;
+  }
   const missing = missingConfig();
   if (missing.length) {
     record("smoke configuration", false, `Missing required GitHub Actions secret(s): ${missing.join(", ")}. Configure the dedicated smoke account; authentication is never weakened or skipped.`);

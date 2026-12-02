@@ -7,3 +7,4 @@ export function defaultJobBudget(maxChunks: number): number;
 export function remainingBudget(jobBudget: number, usage: { generationRequests?: unknown } | null | undefined): number;
 export function redact(value: unknown, secrets?: string[]): string;
 export const PROVIDER_ATTEMPTS_PER_REQUEST: number;
+export function parseBoundedInt(raw: unknown, opts: { min: number; max: number; fallback: number }): number | null;

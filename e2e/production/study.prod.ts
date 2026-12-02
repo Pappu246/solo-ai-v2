@@ -16,7 +16,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { test, expect, type Page, type Request } from '@playwright/test';
 import {
   PROVIDER_ATTEMPTS_PER_REQUEST, canonicalVideoUrl, defaultJobBudget, isValidFlashcard, isValidQuizQuestion,
-  remainingBudget, videoIdFromUrl,
+  parseBoundedInt, remainingBudget, videoIdFromUrl,
 } from '../../scripts/study-smoke-lib.mjs';
 
 /** Usage record written by scripts/study-production-smoke.mjs (job-wide budget + validated URL). */
@@ -26,10 +26,13 @@ function apiUsage(): { generationRequests?: number; jobBudget?: number; videoUrl
   try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
 }
 const USAGE = apiUsage();
-const MAX_CHUNKS = Math.max(1, Math.min(8, Number(process.env.SMOKE_STUDY_MAX_CHUNKS || 4)));
-const JOB_BUDGET = Number(USAGE?.jobBudget) || Number(process.env.SMOKE_STUDY_JOB_BUDGET) || defaultJobBudget(MAX_CHUNKS);
+// Strict parsing: any malformed cap yields a zero budget (fail closed), never NaN.
+const MAX_CHUNKS = parseBoundedInt(process.env.SMOKE_STUDY_MAX_CHUNKS, { min: 1, max: 8, fallback: 4 });
+const JOB_BUDGET = MAX_CHUNKS === null ? null
+  : parseBoundedInt(USAGE ? String(USAGE.jobBudget ?? '') : process.env.SMOKE_STUDY_JOB_BUDGET, { min: 2, max: 40, fallback: defaultJobBudget(MAX_CHUNKS) });
 // In CI the API layer always runs first; without its record the browser layer may spend at most one pass.
-const GENERATION_BUDGET = USAGE ? remainingBudget(JOB_BUDGET, USAGE) : MAX_CHUNKS + 1;
+const GENERATION_BUDGET = MAX_CHUNKS === null || JOB_BUDGET === null ? 0
+  : USAGE ? remainingBudget(JOB_BUDGET, USAGE) : MAX_CHUNKS + 1;
 // Only a validated, canonical URL is ever typed into the app — never the raw dispatch input.
 const VIDEO_ID = videoIdFromUrl(USAGE?.videoUrl || process.env.SMOKE_STUDY_VIDEO_URL?.trim() || 'dQw4w9WgXcQ');
 const VIDEO_URL = VIDEO_ID ? canonicalVideoUrl(VIDEO_ID) : '';
