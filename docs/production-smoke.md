@@ -126,7 +126,7 @@ The smoke account must be approved by the access gate (listing it in the Edge Fu
 
 ### When it runs
 
-- **Manual:** Actions → Production Smoke Gates → Run workflow → enable **Run the authenticated Study production smoke**.
+- **Manual:** Actions → Production Smoke Gates → Run workflow (branch **main**) → enable **Run the authenticated Study production smoke**. Dispatches from any other branch skip this job, so unreviewed branch code never runs with the smoke credentials. (For complete isolation, move the smoke secrets into a GitHub environment whose deployment branches are limited to `main`.)
 - **After a production Study deploy:** automatically after a successful *manual* (`workflow_dispatch`) run of `Deploy Supabase Study Function` on `main`. Validation-only push/PR runs of that workflow do not trigger it.
 - Never on pull requests or on every frontend deployment (each run spends a few model calls).
 

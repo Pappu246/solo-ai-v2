@@ -88,8 +88,11 @@ jobs:
     #  - automatically after a real production Study deploy (the deploy job only
     #    runs on a manual workflow_dispatch of "Deploy Supabase Study Function" on main;
     #    push/PR runs of that workflow are validation-only and are excluded here).
+    # Secret-bearing job: manual runs are restricted to the reviewed code on main
+    # (a dispatch against another branch would run that branch's unreviewed smoke
+    # scripts with the smoke-account credentials).
     if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.run_study == true) ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_study == true && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Deploy Supabase Study Function' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 25
