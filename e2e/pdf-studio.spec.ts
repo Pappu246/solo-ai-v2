@@ -2186,9 +2186,8 @@ test.describe('PDF Studio', () => {
       + filler('Page one', 30) + '\n\n'
       + '## Page Two\n\n'
       + 'This page carries an image below the text.\n\n'
-      + filler('Page two', 20) + '\n\n'
       + `![diagram](${TEST_IMAGE_URL})\n\n`
-      + filler('Page two continued', 10) + '\n\n'
+      + filler('Page two', 20) + '\n\n'
       + '## Page Three\n\n'
       + filler('Page three', 30) + '\n';
     await editor(page).fill(doc);
