@@ -233,9 +233,9 @@ function canvasHasColoredPixels(
     const b = data[i + 2];
     const maxC = Math.max(r, g, b);
     const minC = Math.min(r, g, b);
-    // Colored pixel: channels differ by more than 25 (grayscale text has
-    // near-equal channels; our blue test image has R=60, G=120, B=200).
-    if (maxC - minC > 25) return true;
+    // The test image is solid magenta. Match that distinctive colour rather
+    // than any chromatic pixel; accented headings/links are not images.
+    if (r > 220 && b > 220 && g < 40) return true;
   }
   return false;
 }
@@ -287,7 +287,18 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
     // its object store, so image data may be unavailable. The canvas pixel
     // check above is the authoritative page-level image verification.
 
-    pages.push({ index: i, sizePt: { width: viewport.width, height: viewport.height }, imageNames, image });
+    // Use the PDF page view box (PDF points), not viewport dimensions
+    // which are affected by PDF.js scaling/userUnit.
+    const [x1, y1, x2, y2] = page.view;
+    const widthPt = x2 - x1;
+    const heightPt = y2 - y1;
+    const rotated = page.rotate === 90 || page.rotate === 270;
+    pages.push({
+      index: i,
+      sizePt: rotated ? { width: heightPt, height: widthPt } : { width: widthPt, height: heightPt },
+      imageNames,
+      image,
+    });
   }
 
   await task.destroy();
@@ -504,7 +515,7 @@ function tinyPng(): Buffer {
  */
 function smallPng(): Buffer {
   return Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAASwAAADICAYAAABS39xVAAACq0lEQVR4nO3UMQ0AIADAMIQhDIm4Agt8ZEmP/rs25toHoGD8DgB4ZVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARmGBWQYFpBhWECGYQEZhgVkGBaQYVhAhmEBGYYFZBgWkGFYQIZhARkXQP1+LKoFd1cAAAAASUVORK5CYII=',
+    'iVBORw0KGgoAAAANSUhEUgAAASwAAADICAIAAADdvUsCAAACQ0lEQVR4nO3TMQEAIAzAsIF/z0NGDxIFfXp2doDOrQPgdyaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSFmQoiZEGImhJgJIWZCiJkQYiaEmAkhZkKImRBiJoSYCSH2AGvpA45L1scUAAAAAElFTkSuQmCC',
     'base64',
   );
 }
@@ -2155,36 +2166,19 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    // Build a 3-page document where the image appears only on page 2.
-    // Page 1: text-only intro. Page 2: text + image. Page 3: text-only outro.
-    // This verifies page-level image detection: only page 2 should report
-    // an image; pages 1 and 3 must NOT be falsely marked as carrying images.
-    // Page breaks come from actual content volume (natural print layout),
-    // not markdown horizontal rules (--- renders as <hr>, not a page break).
-    const filler = (label: string, n: number) =>
-      Array.from({ length: n }, (_, i) =>
-        `${label} paragraph ${i + 1}. `
-        + 'This line adds body content so the section spans a full printed page. '
-        + 'Additional text here increases the page height and forces a natural '
-        + 'page break in the print output based on real layout, not separator syntax.',
-      ).join('\n\n');
+    // Create three deterministic pages with explicit print breaks. The
+    // image is immediately after the page-two heading, so it belongs only there.
     const doc =
-      '## Page One\n\n'
-      + filler('Page one', 12) + '\n\n'
-      + '## Page Two\n\n'
-      + 'This page carries an image below the text.\n\n'
-      + filler('Page two', 8) + '\n\n'
-      + `![diagram](${TEST_IMAGE_URL})\n\n`
-      + filler('Page two continued', 4) + '\n\n'
-      + '## Page Three\n\n'
-      + filler('Page three', 12) + '\n';
+      '## Page One\\n\\n'
+      + 'This is the first page with text only. It should not carry any image.\\n\\n'
+      + '## Page Two\\n\\n'
+      + 'This page carries an image below the text.\\n\\n'
+      + `![diagram](${TEST_IMAGE_URL})\\n\\n`
+      + '## Page Three\\n\\n'
+      + 'This is the final page with text only. It should not carry any image.\\n';
     await editor(page).fill(doc);
     await waitForPreviewText(page, 'Page Three');
 
-    // Markdown's `---` is a horizontal rule, not a PDF page break. Apply
-    // explicit print page breaks to the second and third section headings in
-    // the live preview DOM; printPdf() captures that same live DOM. This keeps
-    // the fixture deterministic and makes the intended page placement real.
     await page.frameLocator(PREVIEW_FRAME).locator('.doc .body h2').evaluateAll((headings: HTMLElement[]) => {
       for (const heading of headings.slice(1)) heading.style.breakBefore = 'page';
     });
