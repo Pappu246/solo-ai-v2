@@ -108,16 +108,21 @@ jobs:
       SMOKE_FORBIDDEN_EMAILS: ${{ secrets.SMOKE_FORBIDDEN_EMAILS }}
       # Public client key (not a service-role key); used only to sign in as the smoke user.
       SMOKE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_CGJc_QEGr-DBNIR7hjJI_w_vj_NmxlA
-      # Passed via env (never interpolated into shell) so a dispatch input cannot inject commands.
-      SMOKE_STUDY_VIDEO_URL: ${{ inputs.study_video_url || 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }}
       SMOKE_STUDY_MAX_CHUNKS: "4"
+      # Job-wide cap on model-spending Study requests, shared by the API and browser layers
+      # (each request can make up to 3 provider attempts server-side).
+      SMOKE_STUDY_JOB_BUDGET: "14"
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with: { node-version: 20, cache: npm }
 
-      - name: Check smoke configuration (secret names only)
+      - name: Check smoke configuration (secret names only) and validate the video link
+        env:
+          # The raw dispatch input is confined to this step (passed via env, never interpolated
+          # into shell). Only the canonical URL rebuilt from a validated 11-char id is exported.
+          STUDY_VIDEO_INPUT: ${{ inputs.study_video_url }}
         run: |
           missing=""
           [ -n "$SMOKE_USER_EMAIL" ] || missing="$missing SMOKE_USER_EMAIL"
@@ -127,8 +132,18 @@ jobs:
             exit 1
           fi
           echo "Smoke account secrets are configured (values not printed)."
+          canonical=$(node --input-type=module -e '
+            import { canonicalVideoUrl, videoIdFromUrl } from "./scripts/study-smoke-lib.mjs";
+            const id = videoIdFromUrl(process.env.STUDY_VIDEO_INPUT?.trim() || "dQw4w9WgXcQ");
+            if (!id) process.exit(3);
+            process.stdout.write(canonicalVideoUrl(id));
+          ') || { echo "::error title=Study smoke: configuration::study_video_url is not a YouTube link the Study function accepts."; exit 1; }
+          echo "SMOKE_STUDY_VIDEO_URL=$canonical" >> "$GITHUB_ENV"
+          echo "Video id validated: ${canonical##*=}"
 
       - name: Study API smoke (real transcript, notes, quiz, flashcards, coverage, synthesis)
+        env:
+          STUDY_SMOKE_USAGE_FILE: ${{ runner.temp }}/study-smoke-usage.json
         run: node scripts/study-production-smoke.mjs
 
       - name: Install Playwright Chromium
@@ -141,6 +156,8 @@ jobs:
         env:
           CI: "true"
           STUDY_SMOKE_SUMMARY_FILE: ${{ runner.temp }}/study-browser-summary.txt
+          # Remaining job-wide budget + validated URL recorded by the API step.
+          STUDY_SMOKE_USAGE_FILE: ${{ runner.temp }}/study-smoke-usage.json
         run: npx playwright test -c playwright.production.config.ts
 
       - name: Report Study browser smoke result

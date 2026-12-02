@@ -8,8 +8,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  annotation, buildOutline, computeCoverage, redact, retryDecision, validateChunkResponse,
-  validateHealth, validateSynthesis, validateTranscriptPlan, videoIdFromUrl,
+  annotation, buildOutline, canonicalVideoUrl, computeCoverage, defaultJobBudget, isValidQuizQuestion, redact,
+  remainingBudget, retryDecision, validateChunkResponse, validateHealth, validateSynthesis, validateTranscriptPlan,
+  videoIdFromUrl,
 } from "./study-smoke-lib.mjs";
 
 const plan = (overrides = {}) => ({
@@ -55,12 +56,26 @@ test("annotation escapes workflow-command metacharacters", () => {
   assert.equal(annotation("error", "a:b,c", "50%\nnext"), "::error title=a%3Ab%2Cc::50%25%0Anext");
 });
 
-test("videoIdFromUrl matches the server's accepted link shapes", () => {
-  assert.equal(videoIdFromUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ");
-  assert.equal(videoIdFromUrl("https://youtu.be/dQw4w9WgXcQ?t=3"), "dQw4w9WgXcQ");
-  assert.equal(videoIdFromUrl("https://youtube.com/shorts/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
-  assert.equal(videoIdFromUrl("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
-  assert.equal(videoIdFromUrl("https://example.com/watch?v=dQw4w9WgXcQ"), null);
+test("videoIdFromUrl mirrors supabase/functions/study/youtube.ts parseVideoId", () => {
+  const id = "dQw4w9WgXcQ";
+  for (const accepted of [
+    `https://www.youtube.com/watch?v=${id}`, `https://youtu.be/${id}?t=3`, `https://www.youtu.be/${id}`,
+    `https://youtube.com/shorts/${id}`, `https://m.youtube.com/watch?v=${id}`, `https://music.youtube.com/watch?v=${id}`,
+    `https://www.youtube-nocookie.com/embed/${id}`, `https://youtube-nocookie.com/embed/${id}`,
+    `https://www.youtube.com/v/${id}`, `https://www.youtube.com/e/${id}`, `https://www.youtube.com/live/${id}`,
+    `https://www.youtube.com/EMBED/${id}`, `youtube.com/watch?v=${id}`, id,
+  ]) assert.equal(videoIdFromUrl(accepted), id, accepted);
+  for (const rejected of [
+    `https://example.com/watch?v=${id}`, `https://user:pw@evil.example/watch?v=${id}`, "https://www.youtube.com/watch?v=short",
+    `https://www.youtube.com/channel/${id}`, "", "not a url",
+  ]) assert.equal(videoIdFromUrl(rejected), null, rejected);
+});
+
+test("canonicalVideoUrl only ever emits a clean watch URL (no userinfo, tokens or injected commands)", () => {
+  const injected = "https://youtube.com/watch?x=1\n::error::injected&token=SECRET&v=dQw4w9WgXcQ";
+  const url = canonicalVideoUrl(videoIdFromUrl(injected));
+  assert.equal(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+  assert.throws(() => canonicalVideoUrl("bad\n::x"));
 });
 
 test("validateHealth requires protocol 2", () => {
@@ -94,6 +109,23 @@ test("validateChunkResponse checks sections, quiz and flashcards", () => {
   assert.equal(validateChunkResponse({ notes: notes({ flashcards: [{ front: "F", back: "" }] }), index: 0 }, 0).ok, false);
   // Empty-but-valid arrays are allowed per part; the smoke requires totals > 0 across parts.
   assert.equal(validateChunkResponse({ notes: notes({ quiz: [], flashcards: [] }), index: 0 }, 0).ok, true);
+});
+
+test("isValidQuizQuestion rejects case-insensitive duplicate options like the server", () => {
+  assert.equal(isValidQuizQuestion({ question: "Q", options: ["Paris", "London"], answerIndex: 0 }), true);
+  assert.equal(isValidQuizQuestion({ question: "Q", options: ["Paris", "paris "], answerIndex: 0 }), false);
+  assert.equal(isValidQuizQuestion({ question: "Q", options: ["a", "b", "c", "d", "e", "f", "g"], answerIndex: 0 }), false);
+});
+
+test("job-wide generation budget leaves the browser layer a full pass", () => {
+  const job = defaultJobBudget(4);
+  assert.equal(job, 14);
+  const apiLayerMax = Math.min(4 + 1 + 2, Math.floor(job / 2));
+  assert.ok(remainingBudget(job, { generationRequests: apiLayerMax }) >= 4 + 1);
+  assert.equal(remainingBudget(job, { generationRequests: 20 }), 0);
+  // A missing/corrupt usage record is treated as fully spent (fail closed).
+  assert.equal(remainingBudget(job, null), 0);
+  assert.equal(remainingBudget(job, { generationRequests: -1 }), 0);
 });
 
 test("validateSynthesis requires an overview or revision summary", () => {

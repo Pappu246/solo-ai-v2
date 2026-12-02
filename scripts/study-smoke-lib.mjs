@@ -42,19 +42,48 @@ export function annotation(level, title, message) {
   return `::${level} title=${escapeCommandProperty(title)}::${escapeCommandData(message)}`;
 }
 
-/** Extract the 11-character YouTube id the server would parse (watch, youtu.be, shorts, embed, live, bare id). */
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+const YT_HOSTS = new Set([
+  "www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com",
+  "www.youtube-nocookie.com", "youtube-nocookie.com",
+]);
+const PATH_PREFIXES = new Set(["shorts", "embed", "live", "v", "e"]);
+
+/**
+ * Exact port of supabase/functions/study/youtube.ts parseVideoId, so the smoke
+ * accepts precisely the links the production Study function accepts.
+ */
 export function videoIdFromUrl(input) {
   const raw = String(input ?? "").trim();
-  if (/^[A-Za-z0-9_-]{11}$/.test(raw)) return raw;
-  let url;
-  try { url = new URL(raw); } catch { return null; }
-  const host = url.hostname.replace(/^www\.|^m\./, "");
-  if (host === "youtu.be") return /^[A-Za-z0-9_-]{11}$/.test(url.pathname.slice(1, 12)) ? url.pathname.slice(1, 12) : null;
-  if (host !== "youtube.com" && host !== "music.youtube.com") return null;
-  const v = url.searchParams.get("v");
-  if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
-  const m = url.pathname.match(/^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/);
-  return m ? m[1] : null;
+  if (!raw) return null;
+  if (VIDEO_ID.test(raw)) return raw;
+  try {
+    const url = new URL(raw.startsWith("http") ? raw : `https://${raw}`);
+    const host = url.hostname.toLowerCase();
+    const youtuBe = host === "youtu.be" || host === "www.youtu.be";
+    if (!youtuBe && !YT_HOSTS.has(host)) return null;
+    if (youtuBe) {
+      const id = url.pathname.slice(1).split("/")[0];
+      return VIDEO_ID.test(id) ? id : null;
+    }
+    const v = url.searchParams.get("v");
+    if (v && VIDEO_ID.test(v)) return v;
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length >= 2 && PATH_PREFIXES.has(parts[0].toLowerCase()) && VIDEO_ID.test(parts[1])) return parts[1];
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Canonical watch URL rebuilt from a validated id. The smoke only ever sends and
+ * logs this — never the raw dispatch input (which could carry userinfo, tokens or
+ * newline-injected workflow commands).
+ */
+export function canonicalVideoUrl(videoId) {
+  if (!VIDEO_ID.test(String(videoId ?? ""))) throw new Error("invalid video id");
+  return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
 const nonEmpty = (v) => typeof v === "string" && v.trim().length > 0;
@@ -104,9 +133,11 @@ export function validateTranscriptPlan(plan, { expectedVideoId, maxChunks }) {
 
 /** A quiz question exactly as generate.ts parseQuizQuestion guarantees it. */
 export function isValidQuizQuestion(q) {
-  return Boolean(q) && nonEmpty(q.question) && Array.isArray(q.options) &&
-    q.options.length >= 2 && q.options.length <= 6 && q.options.every(nonEmpty) &&
-    Number.isInteger(q.answerIndex) && q.answerIndex >= 0 && q.answerIndex < q.options.length;
+  if (!q || !nonEmpty(q.question) || !Array.isArray(q.options)) return false;
+  if (q.options.length < 2 || q.options.length > 6 || !q.options.every(nonEmpty)) return false;
+  // Duplicate options (case-insensitive) make the answer ambiguous; the server rejects them too.
+  if (new Set(q.options.map((o) => o.trim().toLowerCase())).size !== q.options.length) return false;
+  return Number.isInteger(q.answerIndex) && q.answerIndex >= 0 && q.answerIndex < q.options.length;
 }
 
 export function isValidFlashcard(c) {
@@ -191,6 +222,26 @@ export const FATAL_CODES = new Set(["unauthorized", "access_pending", "access_bl
  * Bounded: `rate_limited` waits honour retry_after (≤60 s) up to `maxRateWaits`;
  * other retryable failures back off up to `maxRetries`.
  */
+/**
+ * Worst-case provider (model) attempts the server makes per generation request:
+ * supabase/functions/study/generate.ts callStudyModel tries up to `maxAttempts ?? 3` models.
+ */
+export const PROVIDER_ATTEMPTS_PER_REQUEST = 3;
+
+/**
+ * Job-wide budget of model-spending Study requests (chunk + synthesize), shared by the
+ * API smoke and the browser smoke: one full pass each plus a small shared retry pool.
+ */
+export function defaultJobBudget(maxChunks) {
+  return 2 * (maxChunks + 1) + 4;
+}
+
+/** Remaining job budget after the API layer, from its usage record (never negative). */
+export function remainingBudget(jobBudget, usage) {
+  const used = Number.isInteger(usage?.generationRequests) && usage.generationRequests >= 0 ? usage.generationRequests : jobBudget;
+  return Math.max(0, jobBudget - used);
+}
+
 export function retryDecision({ status, body, attempt, rateWaits, maxRetries = 2, maxRateWaits = 3, backoffMs = 5000 }) {
   const code = typeof body?.code === "string" ? body.code : null;
   if (code && FATAL_CODES.has(code)) return { retry: false, reason: `fatal:${code}` };

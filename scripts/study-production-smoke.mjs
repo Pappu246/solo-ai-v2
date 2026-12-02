@@ -27,13 +27,17 @@
  *   SMOKE_STUDY_LANGUAGE    default English
  *   SMOKE_STUDY_MAX_CHUNKS  cost cap: refuse to generate more parts than this (default 4)
  *   SMOKE_FORBIDDEN_EMAILS  comma-separated accounts that must never be used (e.g. the owner)
+ *   SMOKE_STUDY_JOB_BUDGET  job-wide cap on model-spending requests (API + browser layers)
+ *   STUDY_SMOKE_USAGE_FILE  where to record this layer's usage + canonical URL for the browser layer
  *
  * SMOKE_JWT is intentionally NOT accepted: a long-lived pasted token cannot be
  * verified as fresh or as belonging to the dedicated account.
  */
+import { writeFileSync } from "node:fs";
 import {
-  FATAL_CODES, annotation, buildOutline, computeCoverage, redact, retryDecision, validateChunkResponse,
-  validateHealth, validateSynthesis, validateTranscriptPlan, videoIdFromUrl,
+  FATAL_CODES, PROVIDER_ATTEMPTS_PER_REQUEST, annotation, buildOutline, canonicalVideoUrl, computeCoverage,
+  defaultJobBudget, redact, retryDecision, validateChunkResponse, validateHealth, validateSynthesis,
+  validateTranscriptPlan, videoIdFromUrl,
 } from "./study-smoke-lib.mjs";
 
 const DEFAULT_VIDEO = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
@@ -43,15 +47,25 @@ const supabaseUrl = (env("SMOKE_SUPABASE_URL") || "https://vqbzyutqgjbfdwxjkplq.
 const email = env("SMOKE_USER_EMAIL");
 const password = process.env.SMOKE_USER_PASSWORD || "";
 const publishableKey = env("SMOKE_SUPABASE_PUBLISHABLE_KEY");
-const videoUrl = env("SMOKE_STUDY_VIDEO_URL") || DEFAULT_VIDEO;
+// The raw input is only parsed — never logged or sent. Requests use the canonical URL.
+const rawVideoInput = env("SMOKE_STUDY_VIDEO_URL") || DEFAULT_VIDEO;
 const language = env("SMOKE_STUDY_LANGUAGE") || "English";
 const maxChunks = Math.max(1, Math.min(8, Number(env("SMOKE_STUDY_MAX_CHUNKS") || 4)));
 const forbidden = env("SMOKE_FORBIDDEN_EMAILS").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
 const inCi = Boolean(process.env.GITHUB_ACTIONS);
 
-// Hard budget for model-spending calls across the whole run (chunks + synthesis, incl. retries).
-const MODEL_CALL_BUDGET = maxChunks * 3 + 3;
-let modelCalls = 0;
+// Budgets count model-spending requests (chunk + synthesize). Each can make up to
+// PROVIDER_ATTEMPTS_PER_REQUEST provider attempts server-side, so worst-case provider
+// usage is reported as requests × that factor.
+const jobBudget = Math.max(2, Number(env("SMOKE_STUDY_JOB_BUDGET")) || defaultJobBudget(maxChunks));
+// This layer: one pass (every chunk + synthesis) plus a shared pool of 2 retries — never more
+// than half the job budget, so the browser layer always keeps its own full pass.
+const SHARED_GENERATION_RETRIES = 2;
+const generationBudget = Math.min(maxChunks + 1 + SHARED_GENERATION_RETRIES, Math.floor(jobBudget / 2));
+let generationRequests = 0;
+let generationRetriesLeft = SHARED_GENERATION_RETRIES;
+const usageFile = env("STUDY_SMOKE_USAGE_FILE");
+let canonicalUrl = "";
 
 let accessToken = "";
 const secrets = () => [password, accessToken, email].filter(Boolean);
@@ -94,8 +108,10 @@ async function postStudy(payload, { timeoutMs, spendsModel }) {
   let rateWaits = 0;
   for (;;) {
     if (spendsModel) {
-      if (modelCalls >= MODEL_CALL_BUDGET) return { status: 0, body: { code: "smoke_budget", error: `model-call budget of ${MODEL_CALL_BUDGET} exhausted` } };
-      modelCalls++;
+      if (generationRequests >= generationBudget) {
+        return { status: 0, body: { code: "smoke_budget", error: `generation budget of ${generationBudget} request(s) exhausted` } };
+      }
+      generationRequests++;
     }
     let status = 0;
     let body = null;
@@ -107,8 +123,14 @@ async function postStudy(payload, { timeoutMs, spendsModel }) {
       body = { code: "network", error: error instanceof Error ? error.name : "network error", retryable: true };
     }
     if (status === 200) return { status, body };
-    const decision = retryDecision({ status, body, attempt, rateWaits });
+    // The server already falls back across models inside one generation request, so a
+    // model-spending call is retried at most once and only from the shared retry pool.
+    const decision = retryDecision({ status, body, attempt, rateWaits, maxRetries: spendsModel ? 1 : 2 });
     if (!decision.retry) return { status, body };
+    if (spendsModel) {
+      if (generationRetriesLeft <= 0) return { status, body };
+      generationRetriesLeft--;
+    }
     console.log(`[INFO] ${payload.action} HTTP ${status} (${safe(decision.reason)}); retrying in ${Math.round(decision.waitMs / 1000)}s`);
     await sleep(decision.waitMs);
     if (decision.rateWait) rateWaits++; else attempt++;
@@ -169,18 +191,20 @@ async function signIn() {
 async function run() {
   console.log("Solo AI authenticated Study production smoke");
   console.log(`Backend: ${studyUrl}`);
-  console.log(`Video: ${videoUrl} (language ${language}, cost cap ${maxChunks} chunk(s), ${MODEL_CALL_BUDGET} model calls)`);
 
   const missing = missingConfig();
   if (missing.length) {
     record("smoke configuration", false, `Missing required GitHub Actions secret(s): ${missing.join(", ")}. Configure the dedicated smoke account; authentication is never weakened or skipped.`);
     return;
   }
-  const expectedVideoId = videoIdFromUrl(videoUrl);
+  const expectedVideoId = videoIdFromUrl(rawVideoInput);
   if (!expectedVideoId) {
-    record("smoke configuration", false, "SMOKE_STUDY_VIDEO_URL is not a valid YouTube URL.");
+    // Do not echo the input: it could carry credentials or injected workflow commands.
+    record("smoke configuration", false, "SMOKE_STUDY_VIDEO_URL is not a YouTube link the Study function accepts.");
     return;
   }
+  canonicalUrl = canonicalVideoUrl(expectedVideoId);
+  console.log(`Video id: ${expectedVideoId} (language ${language}, cost cap ${maxChunks} chunk(s); this layer ≤${generationBudget} generation request(s), job budget ${jobBudget}, ≤${PROVIDER_ATTEMPTS_PER_REQUEST} provider attempts each)`);
 
   // 0. Boundary: production must still reject anonymous requests.
   try {
@@ -210,7 +234,7 @@ async function run() {
   }
 
   // 3. Transcript extraction from the real YouTube video.
-  const transcript = await postStudy({ action: "transcript", url: videoUrl, language }, { timeoutMs: 60_000, spendsModel: false });
+  const transcript = await postStudy({ action: "transcript", url: canonicalUrl, language }, { timeoutMs: 60_000, spendsModel: false });
   if (transcript.status !== 200) {
     record("transcript extraction", false, describeFailure(transcript));
     return;
@@ -280,8 +304,17 @@ async function run() {
 }
 
 function finish() {
+  // Hand the browser layer what it may still spend, and the validated canonical URL.
+  // Written first so a write failure is itself counted as a failed check.
+  if (usageFile) {
+    try {
+      writeFileSync(usageFile, JSON.stringify({ generationRequests, jobBudget, videoUrl: canonicalUrl || null }));
+    } catch (error) {
+      record("usage record written", false, error instanceof Error ? error.message : String(error));
+    }
+  }
   const failed = checks.filter((c) => !c.ok);
-  const summary = `Study smoke summary: ${checks.length - failed.length}/${checks.length} checks passed; ${modelCalls} model call(s) used of ${MODEL_CALL_BUDGET}.`;
+  const summary = `Study smoke summary: ${checks.length - failed.length}/${checks.length} checks passed; ${generationRequests}/${generationBudget} generation request(s) used (≤${generationRequests * PROVIDER_ATTEMPTS_PER_REQUEST} provider attempts; job budget ${jobBudget}).`;
   console.log(summary);
   if (inCi) console.log(annotation(failed.length || !checks.length ? "error" : "notice", "Study smoke summary", summary));
   if (failed.length || !checks.length) {
