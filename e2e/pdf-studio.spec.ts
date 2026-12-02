@@ -2165,6 +2165,14 @@ test.describe('PDF Studio', () => {
     await editor(page).fill(doc);
     await waitForPreviewText(page, 'Page Three');
 
+    // Markdown's `---` is a horizontal rule, not a PDF page break. Apply
+    // explicit print page breaks to the second and third section headings in
+    // the live preview DOM; printPdf() captures that same live DOM. This keeps
+    // the fixture deterministic and makes the intended page placement real.
+    await page.frameLocator(PREVIEW_FRAME).locator('.doc .body h2').evaluateAll((headings: HTMLElement[]) => {
+      for (const heading of headings.slice(1)) heading.style.breakBefore = 'page';
+    });
+
     const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() }, printBackground: false });
     const analysis = await analyzePdf(buffer);
 
