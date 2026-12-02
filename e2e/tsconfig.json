@@ -21,6 +21,7 @@
   "include": [
     "./**/*.ts",
     "../playwright.config.ts",
+    "../playwright.production.config.ts",
     "../vite.demo.config.ts"
   ]
 }
