@@ -226,15 +226,13 @@ function canvasHasColoredPixels(
   if (!w || !h) return false;
   const imageData = ctx.getImageData(0, 0, w, h);
   const data = imageData.data;
-  // Sample every 4th pixel for performance; check for colored (non-grayscale) pixels.
+  // Sample every 4th pixel for performance. The test image is solid magenta;
+  // match that distinctive colour rather than any chromatic pixel, so
+  // accented headings/links (which are not images) do not trigger detection.
   for (let i = 0; i < data.length; i += 16) {
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
-    const maxC = Math.max(r, g, b);
-    const minC = Math.min(r, g, b);
-    // The test image is solid magenta. Match that distinctive colour rather
-    // than any chromatic pixel; accented headings/links are not images.
     if (r > 220 && b > 220 && g < 40) return true;
   }
   return false;
