@@ -258,7 +258,11 @@ async function analyzePdf(buffer: Buffer): Promise<PdfAnalysis> {
 
   for (let i = 1; i <= doc.numPages; i++) {
     const page = await doc.getPage(i);
-    const viewport = page.getViewport({ scale: 1 });
+    // Render at scale 0.5: 4x fewer pixels than scale 1, so 50+ page
+    // documents render well within the test timeout. Colored-pixel
+    // detection is unaffected — a 300×200 image at scale 0.5 is still
+    // 150×100 px, far more than the every-4th-pixel sampler needs.
+    const viewport = page.getViewport({ scale: 0.5 });
 
     // Render the page to a canvas and check for colored (non-grayscale) pixels.
     // This detects images regardless of whether they're direct XObjects or
@@ -331,12 +335,15 @@ async function printPdf(
   const srcdoc = await previewLiveHtml(page);
   // Strip preview-only chrome: page-boundary ticks, editor styles, and the
   // <title> element (Chromium renders its text as a duplicate text item on
-  // page 1 of the print output).
+  // page 1 of the print output). Also strip loading="lazy" from <img> tags:
+  // lazy images are not fetched before page.pdf() runs, so they never get
+  // embedded as XObjects in the printed output.
   const docHtml = srcdoc
     .replace(/<style>\s*body \{ position: relative; \}[\s\S]*?<\/style>/g, '')
     .replace(/<div class="pdf-page-guides"[^>]*>[\s\S]*?<\/div>/g, '')
     .replace(/<style>\s*\.doc \.body[\s\S]*?<\/style>/g, '')
-    .replace(/<title>[\s\S]*?<\/title>/i, '');
+    .replace(/<title>[\s\S]*?<\/title>/i, '')
+    .replace(/\s+loading="lazy"/gi, '');
 
   // Serve the document and test images over a real HTTP server. Chromium's
   // print engine only embeds images as XObjects when they are loaded from a
@@ -2152,16 +2159,25 @@ test.describe('PDF Studio', () => {
     // Page 1: text-only intro. Page 2: text + image. Page 3: text-only outro.
     // This verifies page-level image detection: only page 2 should report
     // an image; pages 1 and 3 must NOT be falsely marked as carrying images.
+    // Page breaks come from actual content volume (natural print layout),
+    // not markdown horizontal rules (--- renders as <hr>, not a page break).
+    const filler = (label: string, n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        `${label} paragraph ${i + 1}. `
+        + 'This line adds body content so the section spans a full printed page. '
+        + 'Additional text here increases the page height and forces a natural '
+        + 'page break in the print output based on real layout, not separator syntax.',
+      ).join('\n\n');
     const doc =
       '## Page One\n\n'
-      + 'This is the first page with text only. It should not carry any image.\n\n'
-      + '---\n\n'
+      + filler('Page one', 12) + '\n\n'
       + '## Page Two\n\n'
       + 'This page carries an image below the text.\n\n'
+      + filler('Page two', 8) + '\n\n'
       + `![diagram](${TEST_IMAGE_URL})\n\n`
-      + '---\n\n'
+      + filler('Page two continued', 4) + '\n\n'
       + '## Page Three\n\n'
-      + 'This is the final page with text only. It should not carry any image.\n';
+      + filler('Page three', 12) + '\n';
     await editor(page).fill(doc);
     await waitForPreviewText(page, 'Page Three');
 
