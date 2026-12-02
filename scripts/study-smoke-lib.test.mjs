@@ -1,0 +1,134 @@
+/**
+ * Unit tests for the Study smoke ASSERTION logic only (validators, coverage,
+ * retry policy, redaction). They prove the smoke rejects bad production
+ * responses; they are not — and must never be reported as — production
+ * acceptance. Production acceptance is the live run of
+ * scripts/study-production-smoke.mjs + e2e/production/study.prod.ts.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  annotation, buildOutline, computeCoverage, redact, retryDecision, validateChunkResponse,
+  validateHealth, validateSynthesis, validateTranscriptPlan, videoIdFromUrl,
+} from "./study-smoke-lib.mjs";
+
+const plan = (overrides = {}) => ({
+  protocol: 2,
+  videoId: "dQw4w9WgXcQ",
+  source: "youtube",
+  title: "A video",
+  track: { language: "en", kind: "manual", format: null },
+  timed: true,
+  totalSegments: 60,
+  totalChars: 2400,
+  chunks: [
+    { index: 0, start: 0, end: 100, contextLines: 0, segments: 30, text: "[0:00] hello" },
+    { index: 1, start: 100, end: 212, contextLines: 3, segments: 30, text: "[1:40] world" },
+  ],
+  coveredSegments: 60,
+  omitted: [],
+  ...overrides,
+});
+
+const notes = (overrides = {}) => ({
+  summary: "Part summary",
+  sections: [{ heading: "Intro", timestamp: 0, points: ["A point"], explanation: null, examples: [] }],
+  definitions: [],
+  keyConcepts: [{ text: "Concept", timestamp: 0 }],
+  facts: [],
+  formulas: [],
+  quiz: [{ question: "Q?", options: ["a", "b", "c"], answerIndex: 1, explanation: "", timestamp: 0 }],
+  flashcards: [{ front: "F", back: "B", timestamp: 0 }],
+  ...overrides,
+});
+
+test("redact removes passwords, tokens, bearer headers and emails", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl";
+  const out = redact(`user smoke@example.com pw hunter2-secret token ${jwt} Authorization: Bearer abc.def.ghi`, ["hunter2-secret"]);
+  assert.ok(!out.includes("hunter2-secret"));
+  assert.ok(!out.includes(jwt));
+  assert.ok(!out.includes("smoke@example.com"));
+  assert.ok(!out.includes("abc.def.ghi"));
+});
+
+test("annotation escapes workflow-command metacharacters", () => {
+  assert.equal(annotation("error", "a:b,c", "50%\nnext"), "::error title=a%3Ab%2Cc::50%25%0Anext");
+});
+
+test("videoIdFromUrl matches the server's accepted link shapes", () => {
+  assert.equal(videoIdFromUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(videoIdFromUrl("https://youtu.be/dQw4w9WgXcQ?t=3"), "dQw4w9WgXcQ");
+  assert.equal(videoIdFromUrl("https://youtube.com/shorts/dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(videoIdFromUrl("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
+  assert.equal(videoIdFromUrl("https://example.com/watch?v=dQw4w9WgXcQ"), null);
+});
+
+test("validateHealth requires protocol 2", () => {
+  assert.equal(validateHealth({ ok: true, protocol: 2, limits: { maxChunks: 40 } }).ok, true);
+  assert.equal(validateHealth({ ok: true }).ok, false);
+  assert.equal(validateHealth(null).ok, false);
+});
+
+test("validateTranscriptPlan accepts a complete real-shaped plan", () => {
+  const v = validateTranscriptPlan(plan(), { expectedVideoId: "dQw4w9WgXcQ", maxChunks: 4 });
+  assert.equal(v.ok, true, v.detail);
+});
+
+test("validateTranscriptPlan rejects omitted ranges, partial coverage, wrong video, imports and cost overruns", () => {
+  const opts = { expectedVideoId: "dQw4w9WgXcQ", maxChunks: 4 };
+  assert.equal(validateTranscriptPlan(plan({ omitted: [{ start: 1, end: 2, segments: 1 }] }), opts).ok, false);
+  assert.equal(validateTranscriptPlan(plan({ coveredSegments: 30 }), opts).ok, false);
+  assert.equal(validateTranscriptPlan(plan({ videoId: "xxxxxxxxxxx" }), opts).ok, false);
+  assert.equal(validateTranscriptPlan(plan({ source: "import" }), opts).ok, false);
+  assert.equal(validateTranscriptPlan(plan(), { ...opts, maxChunks: 1 }).ok, false);
+  assert.equal(validateTranscriptPlan(plan({ chunks: [] }), opts).ok, false);
+  assert.equal(validateTranscriptPlan(plan({ totalSegments: 0 }), opts).ok, false);
+});
+
+test("validateChunkResponse checks sections, quiz and flashcards", () => {
+  assert.equal(validateChunkResponse({ notes: notes(), index: 0, model: "m" }, 0).ok, true);
+  assert.equal(validateChunkResponse({ notes: notes(), index: 1 }, 0).ok, false);
+  assert.equal(validateChunkResponse({ notes: notes({ sections: [] }), index: 0 }, 0).ok, false);
+  assert.equal(validateChunkResponse({ notes: notes({ quiz: [{ question: "Q", options: ["a"], answerIndex: 0 }] }), index: 0 }, 0).ok, false);
+  assert.equal(validateChunkResponse({ notes: notes({ quiz: [{ question: "Q", options: ["a", "b"], answerIndex: 2 }] }), index: 0 }, 0).ok, false);
+  assert.equal(validateChunkResponse({ notes: notes({ flashcards: [{ front: "F", back: "" }] }), index: 0 }, 0).ok, false);
+  // Empty-but-valid arrays are allowed per part; the smoke requires totals > 0 across parts.
+  assert.equal(validateChunkResponse({ notes: notes({ quiz: [], flashcards: [] }), index: 0 }, 0).ok, true);
+});
+
+test("validateSynthesis requires an overview or revision summary", () => {
+  assert.equal(validateSynthesis({ synthesis: { title: "", mainTopic: "", overview: "x", revisionSummary: [] } }).ok, true);
+  assert.equal(validateSynthesis({ synthesis: { title: "t", mainTopic: "", overview: "", revisionSummary: ["p"] } }).ok, true);
+  assert.equal(validateSynthesis({ synthesis: { title: "t", mainTopic: "", overview: "", revisionSummary: [] } }).ok, false);
+  assert.equal(validateSynthesis({}).ok, false);
+});
+
+test("computeCoverage follows the client rule: complete only when every segment was processed", () => {
+  const p = plan();
+  assert.equal(computeCoverage(p, [{ index: 0, segments: 30, status: "done" }, { index: 1, segments: 30, status: "done" }]).status, "complete");
+  const partial = computeCoverage(p, [{ index: 0, segments: 30, status: "done" }, { index: 1, segments: 30, status: "failed" }]);
+  assert.equal(partial.status, "partial");
+  assert.deepEqual(partial.failedChunks, [1]);
+  assert.equal(computeCoverage(plan({ omitted: [{ start: 0, end: 1, segments: 1 }] }), [{ index: 0, segments: 30, status: "done" }, { index: 1, segments: 30, status: "done" }]).status, "partial");
+});
+
+test("buildOutline mirrors the client synthesis request", () => {
+  const outline = buildOutline(plan(), [notes(), notes({ summary: "" })], "complete");
+  assert.equal(outline.titleHint, "A video");
+  assert.equal(outline.sections.length, 2);
+  assert.deepEqual(outline.summaries, ["Part summary"]);
+  assert.equal(outline.coverage, "complete");
+});
+
+test("retryDecision is bounded and never retries fatal errors", () => {
+  assert.equal(retryDecision({ status: 401, body: { code: "unauthorized" }, attempt: 0, rateWaits: 0 }).retry, false);
+  assert.equal(retryDecision({ status: 403, body: { code: "access_pending" }, attempt: 0, rateWaits: 0 }).retry, false);
+  assert.equal(retryDecision({ status: 429, body: { code: "usage_limit", retryable: false }, attempt: 0, rateWaits: 0 }).retry, false);
+  const rl = retryDecision({ status: 429, body: { code: "rate_limited", retry_after: 7 }, attempt: 0, rateWaits: 0 });
+  assert.deepEqual([rl.retry, rl.waitMs, rl.rateWait], [true, 7000, true]);
+  assert.equal(retryDecision({ status: 429, body: { code: "rate_limited", retry_after: 7 }, attempt: 0, rateWaits: 3 }).retry, false);
+  assert.equal(retryDecision({ status: 503, body: { code: "model_busy", retryable: true }, attempt: 0, rateWaits: 0 }).retry, true);
+  assert.equal(retryDecision({ status: 503, body: { code: "model_busy", retryable: true }, attempt: 2, rateWaits: 0 }).retry, false);
+  assert.equal(retryDecision({ status: 400, body: { code: "invalid_request" }, attempt: 0, rateWaits: 0 }).retry, false);
+  assert.equal(retryDecision({ status: 0, body: { code: "network", retryable: true }, attempt: 0, rateWaits: 0 }).retry, true);
+});
