@@ -2167,13 +2167,13 @@ test.describe('PDF Studio', () => {
     // Create three deterministic pages with explicit print breaks. The
     // image is immediately after the page-two heading, so it belongs only there.
     const doc =
-      '## Page One\\n\\n'
-      + 'This is the first page with text only. It should not carry any image.\\n\\n'
-      + '## Page Two\\n\\n'
-      + 'This page carries an image below the text.\\n\\n'
-      + `![diagram](${TEST_IMAGE_URL})\\n\\n`
-      + '## Page Three\\n\\n'
-      + 'This is the final page with text only. It should not carry any image.\\n';
+      '## Page One\n\n'
+      + 'This is the first page with text only. It should not carry any image.\n\n'
+      + '## Page Two\n\n'
+      + 'This page carries an image below the text.\n\n'
+      + `![diagram](${TEST_IMAGE_URL})\n\n`
+      + '## Page Three\n\n'
+      + 'This is the final page with text only. It should not carry any image.\n';
     await editor(page).fill(doc);
     await waitForPreviewText(page, 'Page Three');
 
