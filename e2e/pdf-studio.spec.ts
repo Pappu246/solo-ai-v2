@@ -2164,22 +2164,35 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
 
-    // Create three deterministic pages with explicit print breaks. The
-    // image is immediately after the page-two heading, so it belongs only there.
+    // Build a 3-page document where the image appears only on page 2.
+    // Page 1: text-only intro. Page 2: text + image. Page 3: text-only outro.
+    // This verifies page-level image detection: only page 2 should report
+    // an image; pages 1 and 3 must NOT be falsely marked as carrying images.
+    // Page breaks come from actual content volume (natural print layout),
+    // not CSS page-break properties (Chromium's print engine may not honor
+    // break-before on nested elements) or markdown horizontal rules.
+    const filler = (label: string, n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        `${label} paragraph ${i + 1}. `
+        + 'This line adds body content so the section spans a full printed page. '
+        + 'Additional text here increases the page height and forces a natural '
+        + 'page break in the print output based on real layout, not separator '
+        + 'syntax or CSS properties that the print engine may ignore. '
+        + 'More filler text ensures the section has enough body content to '
+        + 'overflow onto the next printed page naturally.',
+      ).join('\n\n');
     const doc =
       '## Page One\n\n'
-      + 'This is the first page with text only. It should not carry any image.\n\n'
+      + filler('Page one', 30) + '\n\n'
       + '## Page Two\n\n'
       + 'This page carries an image below the text.\n\n'
+      + filler('Page two', 20) + '\n\n'
       + `![diagram](${TEST_IMAGE_URL})\n\n`
+      + filler('Page two continued', 10) + '\n\n'
       + '## Page Three\n\n'
-      + 'This is the final page with text only. It should not carry any image.\n';
+      + filler('Page three', 30) + '\n';
     await editor(page).fill(doc);
     await waitForPreviewText(page, 'Page Three');
-
-    await page.frameLocator(PREVIEW_FRAME).locator('.doc .body h2').evaluateAll((headings: HTMLElement[]) => {
-      for (const heading of headings.slice(1)) heading.style.breakBefore = 'page';
-    });
 
     const buffer = await printPdf(page, { images: { [TEST_IMAGE_URL]: smallPng() }, printBackground: false });
     const analysis = await analyzePdf(buffer);
