@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: npm run check
       - run: npm run test:scripts
@@ -26,13 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
-        with: { node-version: 20, cache: npm }
+        with: { node-version: 22, cache: npm }
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
         env: { CI: true, E2E_CSP: 1 }
   edge-functions:
-    name: Edge function (Deno)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env: { DENO_NO_PACKAGE_JSON: 1 }
