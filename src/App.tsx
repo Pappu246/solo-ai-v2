@@ -12,7 +12,6 @@ import { useKnowledge } from './hooks/useKnowledge';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useAccess } from './hooks/useAccess';
 import { isSupabaseConfigured } from './lib/supabase';
-import { clearLegacyStudyCache } from './lib/study/study';
 import { retrieveKnowledge, selectMemories, buildChatContext } from './lib/knowledge/retriever';
 import { toFriendlyError } from './lib/errors';
 import { AuthScreen } from './components/auth/AuthScreen';
@@ -68,7 +67,9 @@ function Shell() {
   // The legacy Study key had no owner. Purge it once an authenticated account is known;
   // future history reads and writes are namespaced by this user id.
   useEffect(() => {
-    if (user?.id) clearLegacyStudyCache();
+    if (!user?.id) return;
+    // Old Study history has no stored owner, so it cannot be safely assigned.
+    try { window.localStorage.removeItem('solo-ai-study-packs'); } catch { /* storage may be unavailable */ }
   }, [user?.id]);
 
   // ── Phase 2 data ───────────────────────────────────────────────────────────
