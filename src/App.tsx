@@ -12,6 +12,7 @@ import { useKnowledge } from './hooks/useKnowledge';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { useAccess } from './hooks/useAccess';
 import { isSupabaseConfigured } from './lib/supabase';
+import { clearLegacyStudyCache } from './lib/study/study';
 import { retrieveKnowledge, selectMemories, buildChatContext } from './lib/knowledge/retriever';
 import { toFriendlyError } from './lib/errors';
 import { AuthScreen } from './components/auth/AuthScreen';
@@ -63,6 +64,12 @@ function Shell() {
   const { user, loading: authLoading, signIn, signUp, signOut } = useAuth();
   const { settings, updateSettings, resetSettings } = useSettings(user);
   const { toast } = useToast();
+
+  // The legacy Study key had no owner. Purge it once an authenticated account is known;
+  // future history reads and writes are namespaced by this user id.
+  useEffect(() => {
+    if (user?.id) clearLegacyStudyCache();
+  }, [user?.id]);
 
   // ── Phase 2 data ───────────────────────────────────────────────────────────
   const projectsCtl = useProjects(user);
@@ -418,7 +425,7 @@ function Shell() {
         )}
 
         {view.kind === 'study' && (
-          <LazyView><StudyView /></LazyView>
+          <LazyView><StudyView key={user?.id ?? 'signed-out'} userId={user?.id ?? null} /></LazyView>
         )}
 
         {view.kind === 'memory' && (
