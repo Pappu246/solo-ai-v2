@@ -1,4 +1,4 @@
--- Repair columns omitted by the legacy CREATE TABLE IF NOT EXISTS chain.
+-- Repair columns omitted when the legacy bootstrap schema already existed.
 -- Safe for both fresh installs and databases where these columns already exist.
 ALTER TABLE public.conversations
   ADD COLUMN IF NOT EXISTS pinned boolean NOT NULL DEFAULT false,
