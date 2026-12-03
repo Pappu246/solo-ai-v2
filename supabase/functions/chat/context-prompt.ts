@@ -33,5 +33,5 @@ export function contextPrompt(c: Ctx | null): string {
     "<SOLO_AI_REFERENCE_CONTEXT>",
     safePromptJson(payload),
     "</SOLO_AI_REFERENCE_CONTEXT>",
-  ].join("\\n");
+  ].join("\n");
 }
