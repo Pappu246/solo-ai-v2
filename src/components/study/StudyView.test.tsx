@@ -70,7 +70,7 @@ function installServer(server: Server) {
 }
 
 function renderView() {
-  return render(<ToastProvider><StudyView /></ToastProvider>);
+  return render(<ToastProvider><StudyView userId="test-user" /></ToastProvider>);
 }
 
 async function generate(url = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ') {
