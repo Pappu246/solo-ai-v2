@@ -8,11 +8,10 @@ export function languagePrompt(name: unknown): string {
   return ` The user's preferred language is ${name}: reply in ${name} unless they clearly write in, or ask for, another language.`;
 }
 function safePromptJson(value: unknown): string {
-  return JSON.stringify(value).replace(/[<>&]/g, (char) => ({
-    "<": "\\u003c",
-    ">": "\\u003e",
-    "&": "\\u0026",
-  })[char]!);
+  const json = JSON.stringify(value) ?? "null";
+  return json.replace(/[<>&]/g, (char) =>
+    char === "<" ? "\\u003c" : char === ">" ? "\\u003e" : "\\u0026"
+  );
 }
 
 /**
