@@ -63,9 +63,12 @@ Deno.test("contextPrompt: emits bounded reference data outside the system role",
     memories: [{ type: "preference", content: "Hindi replies" }],
     knowledge: [{ file_id: "f", file_name: "notes.md", chunk_index: 0, content: "hello" }],
   });
-  const match = text.match(/<SOLO_AI_REFERENCE_CONTEXT>\n([\\s\\S]*)\n<\\/SOLO_AI_REFERENCE_CONTEXT>/);
-  if (!match) throw new Error("reference context must have explicit data delimiters");
-  const payload = JSON.parse(match[1]);
+  const open = "<SOLO_AI_REFERENCE_CONTEXT>";
+  const close = "</SOLO_AI_REFERENCE_CONTEXT>";
+  const start = text.indexOf(open);
+  const end = text.indexOf(close);
+  if (start < 0 || end < start) throw new Error("reference context must have explicit data delimiters");
+  const payload = JSON.parse(text.slice(start + open.length, end).trim());
   eq(payload.projectGuidance, { name: "Atlas", instructions: "Be brief." });
   eq(payload.savedMemories, [{ type: "preference", content: "Hindi replies" }]);
   eq(payload.untrustedFileExcerpts, [{ file_id: "f", file_name: "notes.md", chunk_index: 0, content: "hello" }]);
@@ -83,8 +86,11 @@ Deno.test("contextPrompt: retrieved content cannot close its data boundary", () 
   if (!text.includes("\\u003c/SOLO_AI_REFERENCE_CONTEXT\\u003e")) {
     throw new Error("opening delimiter must be escaped inside untrusted JSON values");
   }
-  const match = text.match(/<SOLO_AI_REFERENCE_CONTEXT>\n([\\s\\S]*)\n<\\/SOLO_AI_REFERENCE_CONTEXT>/);
-  if (!match) throw new Error("reference context delimiter missing");
-  const payload = JSON.parse(match[1]);
+  const open = "<SOLO_AI_REFERENCE_CONTEXT>";
+  const close = "</SOLO_AI_REFERENCE_CONTEXT>";
+  const start = text.indexOf(open);
+  const end = text.indexOf(close);
+  if (start < 0 || end < start) throw new Error("reference context delimiter missing");
+  const payload = JSON.parse(text.slice(start + open.length, end).trim());
   eq(payload.untrustedFileExcerpts[0].content, attack);
 });
