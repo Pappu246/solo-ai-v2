@@ -365,5 +365,5 @@ export function sourcesPromptBlock(sources: WebSearchSource[]): string {
     "<SOLO_AI_WEB_SOURCES_JSON>",
     json,
     "</SOLO_AI_WEB_SOURCES_JSON>",
-  ].join("\\n");
+  ].join("\n");
 }
