@@ -128,7 +128,8 @@ Deno.test("single round: tool call executes and results become a prompt block", 
   assertEquals(result.records[0].tool, "current_time");
   assertEquals(result.records[0].ok, true);
   assertIncludes(result.block, "### Tool results");
-  assertIncludes(result.block, "[current_time]");
+  assertIncludes(result.block, '"tool":"current_time"');
+  assertIncludes(result.block, '"ok":true');
   assertIncludes(result.block, "2026-10-07T12:00:00Z");
   // Second request carried the tool result transcript.
   assertEquals(capture.length, 2);
@@ -213,7 +214,7 @@ Deno.test("tool failures are recorded but do not break the loop", async () => {
   assertEquals(result.stop, "ok");
   assertEquals(result.records.length, 1);
   assertEquals(result.records[0].ok, false);
-  assertIncludes(result.block, "failed");
+  assertIncludes(result.block, '"ok":false');
   assertIncludes(result.block, "does_not_exist");
 });
 
