@@ -280,11 +280,11 @@ function toolTurn(provider: ModelSpec["provider"], call: AgentToolCall, result: 
   return { role: "tool", tool_call_id: call.id, content } as unknown as Message;
 }
 
-// ── Result block for the system prompt ──────────────────────────────────────
+// ── Untrusted tool-result evidence block ─────────────────────────────────────
 
 const MAX_BLOCK_CHARS = 6000;
 
-/** Numbered tool-result block, appended to the system prompt by the caller. */
+/** Bounded JSON tool-result evidence block, appended as a user message by the caller. */
 export function toolResultBlock(records: ToolCallRecord[]): string {
   if (!records.length) return "";
   const opening = [
