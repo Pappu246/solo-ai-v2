@@ -27,7 +27,7 @@ export default tseslint.config(
   },
   {
     // Playwright specs run in Node and drive the browser; no React here.
-    files: ['e2e/**/*.ts', 'playwright.config.ts'],
+    files: ['e2e/**/*.ts', 'playwright.config.ts', 'playwright.production.config.ts'],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },
     rules: { 'react-hooks/rules-of-hooks': 'off', 'react-refresh/only-export-components': 'off' },
   }
