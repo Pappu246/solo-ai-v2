@@ -49,13 +49,13 @@ All six `SECURITY DEFINER` functions in the `public` schema are configured with 
 
 ## Conversation actions & RLS (Phase 3 review)
 
-Reviewed with Phase 3 Chunk 5; no policy or trigger was changed. Current state
-as applied by the migration chain (last writer wins per policy name):
+Current state after the per-command RLS migrations and the P0 repair migration
+`20261203133600_p0_repair_chat_columns_and_message_update_policy.sql`:
 
 | Table / bucket | Policy | Rule |
 | --- | --- | --- |
 | `conversations` | `Users can read/insert/update/delete own conversations` (per-command) + `Users own conversations` (`FOR ALL TO authenticated`, `20260829000100`) | `auth.uid() = user_id` as `USING` and `WITH CHECK` |
-| `messages` | `Users can read/insert/delete own messages` + `Users own messages` (`FOR ALL TO authenticated`) | `auth.uid() = user_id` |
+| `messages` | `Users can read/insert/update/delete own messages` (per-command; UPDATE restored by the P0 migration) | `auth.uid() = user_id`; UPDATE checks both `USING` and `WITH CHECK` |
 | `files` | `Users read/insert/update/delete own files` (per-command) | `auth.uid() = user_id`; insert/update also require `split_part(storage_path,'/',1) = auth.uid()::text` |
 | `file_chunks`, `memories`, `projects` | per-table owner policies | `auth.uid() = user_id` (`file_chunks` insert also needs an owned `files` row) |
 | `storage.objects` (`knowledge`) | `knowledge: users read/upload/update/delete own objects` | `bucket_id = 'knowledge' AND (storage.foldername(name))[1] = auth.uid()::text` |
