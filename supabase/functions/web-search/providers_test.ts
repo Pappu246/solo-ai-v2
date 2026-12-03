@@ -433,7 +433,7 @@ Deno.test("prompt: web source text cannot forge the JSON boundary", () => {
     { title: "Title", url: "https://a.test/", domain: "a.test", snippet: attack, rank: 1 },
   ]);
   assert(block.includes("\\u003c/SOLO_AI_WEB_SOURCES_JSON\\u003e"));
-  assert(!block.includes(`\\n${attack}\\n</SOLO_AI_WEB_SOURCES_JSON>`));
+  assert(!block.includes(attack), "raw source instructions must not appear outside JSON escaping");
 });
 
 Deno.test("events: SSE frames round-trip and malformed input is dropped", () => {
