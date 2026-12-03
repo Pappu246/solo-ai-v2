@@ -375,3 +375,14 @@ describe('pdfUrlTransform', () => {
     expect(pdfUrlTransform('')).toBe('');
   });
 });
+
+describe('renderMarkdownToHtml image attribute escaping', () => {
+  it('escapes quotes from image URLs and alt text before HTML interpolation', async () => {
+    const html = await renderMarkdownToHtml(
+      '![alt"onerror="alert(3)](https://example.com/image.png"onerror="alert(1))',
+    );
+    expect(html).toContain('src="https://example.com/image.png&amp;quot;onerror=&amp;quot;alert(1)"');
+    expect(html).toContain('alt="alt&amp;quot;onerror=&amp;quot;alert(3)"');
+    expect(html).not.toMatch(/<img[^>]+\sonerror=/i);
+  });
+});

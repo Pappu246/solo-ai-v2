@@ -558,15 +558,8 @@ export function PdfTool() {
     };
   }, [preview, editable, scheduleSerialize]);
 
-  // Focus the preview body when entering edit mode.
-  useEffect(() => {
-    if (!editable) return;
-    const frame = previewFrame.current;
-    const win = frame?.contentWindow;
-    const body = win?.document.querySelector('.doc .body') as HTMLElement | null;
-    if (body) body.focus();
-  }, [editable, preview]);
-
+  // The preview is intentionally not auto-focused. Rebuilding its iframe
+  // after source edits must never steal focus from the textarea or settings.
   const runPrint = async () => {
     if (!text.trim()) { toast({ title: tr('Add some text first.'), tone: 'error' }); return; }
     // Flush any pending preview edits so the printed document matches what the
@@ -590,7 +583,14 @@ export function PdfTool() {
     textRef.current = next;
     setText(next);
     syncImageBytes();
-    previewEditedRef.current = true;
+    // Undo/redo changes the markdown source, so the preview must be rebuilt
+    // from that source. Also cancel a pending edit serialization: it refers to
+    // the old iframe DOM and must not overwrite the restored history entry.
+    if (serializeTimer.current) {
+      clearTimeout(serializeTimer.current);
+      serializeTimer.current = null;
+    }
+    previewEditedRef.current = false;
   };
 
   const undo = () => {
@@ -1027,7 +1027,7 @@ export function PdfTool() {
             <Button variant="ghost" size="sm" onClick={() => applyText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
               {tr('Insert sample')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={requestClear} disabled={!text && !title} leftIcon={<Trash2 className="w-3.5 h-3.5" />}>
+            <Button variant="ghost" size="sm" onClick={requestClear} disabled={!text && !title && !subtitle && !footer} leftIcon={<Trash2 className="w-3.5 h-3.5" />}>
               {confirmClear ? tr('Confirm clear') : tr('Clear')}
             </Button>
             {loading && <Spinner className="ml-auto w-4 h-4" />}

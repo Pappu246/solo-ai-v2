@@ -277,3 +277,10 @@ describe('sanitizeTableHeaderContrast', () => {
     expect(sanitizeTableHeaderContrast(html)).toBe(html);
   });
 });
+
+describe('text indentation preservation', () => {
+  it('keeps text-indent when sanitizing pasted inline styles', () => {
+    expect(sanitizeInlineStyle('text-indent: 24px')).toBe('text-indent: 24px');
+    expect(sanitizeHtmlStyles('<p style="text-indent: 24px">Indented</p>')).toContain('text-indent: 24px');
+  });
+});

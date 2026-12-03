@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { htmlToMarkdown, normalizeTaskLists } from './documentEdit';
+import { applyChecklist, applyList } from './documentEdit/editorCommands';
 
 describe('htmlToMarkdown', () => {
   it('serializes headings, paragraphs and blank-line separation', () => {
@@ -219,5 +220,55 @@ describe('normalizeTaskLists', () => {
     const md = normalizeTaskLists('- [ ] top\n  - [ ] nested');
     expect(md).toContain('- ☐ top');
     expect(md).toContain('  - ☐ nested');
+  });
+});
+
+
+describe('PDF Studio editor list commands', () => {
+  function selectAcross(root: HTMLElement) {
+    const blocks = [...root.querySelectorAll('p, li')] as HTMLElement[];
+    const first = blocks[0];
+    const last = blocks[blocks.length - 1];
+    const range = document.createRange();
+    range.setStart(first.firstChild ?? first, 0);
+    const lastNode = last.lastChild ?? last;
+    range.setEnd(lastNode, lastNode.textContent?.length ?? 0);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+  }
+
+  it('groups selected paragraphs into one sequential ordered list', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<p>First</p><p>Second</p><p>Third</p>';
+    document.body.appendChild(root);
+    try {
+      selectAcross(root);
+      expect(applyList(document, window, 'ol')).toBe(true);
+      const lists = root.querySelectorAll(':scope > ol');
+      expect(lists).toHaveLength(1);
+      expect([...lists[0].querySelectorAll(':scope > li')].map(li => li.textContent)).toEqual([
+        'First', 'Second', 'Third',
+      ]);
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      root.remove();
+    }
+  });
+
+  it('keeps already-existing unordered-list items when applying checklist to a mixed selection', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<p>New task</p><ul><li>Existing task</li></ul>';
+    document.body.appendChild(root);
+    try {
+      selectAcross(root);
+      expect(applyChecklist(document, window)).toBe(true);
+      expect(root.textContent).toContain('New task');
+      expect(root.textContent).toContain('Existing task');
+      expect(root.querySelectorAll('li')).toHaveLength(2);
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      root.remove();
+    }
   });
 });

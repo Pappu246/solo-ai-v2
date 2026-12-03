@@ -564,7 +564,7 @@ export async function renderMarkdownToHtml(markdown: string): Promise<string> {
     result = result.replace(imgRe, (_m, idx: string) => {
       const img = images[Number(idx)];
       const safe = safeImgSrc(img.src);
-      return safe ? `<img src="${safe}" alt="${img.alt.replace(/"/g, "&quot;")}" />` : '';
+      return safe ? `<img src="${escapeHtml(safe)}" alt="${escapeHtml(img.alt)}" />` : '';
     });
   }
   return result;

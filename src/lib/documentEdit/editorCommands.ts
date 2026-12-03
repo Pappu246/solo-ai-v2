@@ -239,25 +239,61 @@ export function applyParagraph(doc: Document, win: Window): boolean {
   return true;
 }
 
-/** Convert the current block(s) to a list type (ul/ol) or back to paragraphs. */
+/** Convert the current block(s) to one list type (ul/ol) or back to paragraphs. */
 export function applyList(doc: Document, win: Window, type: 'ul' | 'ol' | 'none'): boolean {
   const blocks = selectedBlocks(win);
   if (blocks.length === 0) return false;
+
+  if (type === 'none') {
+    const parentLists = new Set<Element>();
+    for (const block of blocks) {
+      if (block.tagName.toLowerCase() !== 'li') continue;
+      const list = block.parentElement;
+      if (list && /^(ul|ol)$/i.test(list.tagName)) parentLists.add(list);
+      const p = doc.createElement('p');
+      while (block.firstChild) p.appendChild(block.firstChild);
+      block.replaceWith(p);
+    }
+    for (const list of parentLists) {
+      if (list.children.length === 0) list.remove();
+    }
+    return true;
+  }
+
+  const firstBlock = blocks[0];
+  const firstList = firstBlock.tagName.toLowerCase() === 'li'
+    ? firstBlock.parentElement
+    : null;
+  const insertionPoint = firstList && /^(ul|ol)$/i.test(firstList.tagName)
+    ? firstList
+    : firstBlock;
+  const insertionParent = insertionPoint.parentNode;
+  if (!insertionParent) return false;
+
+  // Insert one shared list at the first selected block. Existing list items
+  // are moved (not flattened), while paragraphs/headings become list items.
+  const list = doc.createElement(type);
+  insertionParent.insertBefore(list, insertionPoint);
+  const previousLists = new Set<Element>();
+
   for (const block of blocks) {
-    if (type === 'none') {
-      if (block.tagName.toLowerCase() === 'li') {
-        const p = doc.createElement('p');
-        while (block.firstChild) p.appendChild(block.firstChild);
-        block.replaceWith(p);
-      }
+    if (block.tagName.toLowerCase() === 'li') {
+      const previousList = block.parentElement;
+      if (previousList && /^(ul|ol)$/i.test(previousList.tagName)) previousLists.add(previousList);
+      list.appendChild(block);
       continue;
     }
-    if (block.tagName.toLowerCase() === type) continue;
+
     const li = doc.createElement('li');
+    const style = block.getAttribute('style');
+    if (style) li.setAttribute('style', style);
     while (block.firstChild) li.appendChild(block.firstChild);
-    const list = doc.createElement(type);
     list.appendChild(li);
-    block.replaceWith(list);
+    block.remove();
+  }
+
+  for (const previousList of previousLists) {
+    if (previousList.children.length === 0) previousList.remove();
   }
   return true;
 }
@@ -271,25 +307,41 @@ export function applyList(doc: Document, win: Window, type: 'ul' | 'ol' | 'none'
 export function applyChecklist(doc: Document, win: Window): boolean {
   const blocks = selectedBlocks(win);
   if (blocks.length === 0) return false;
+
+  // Existing unordered-list items already are checklist items. Leave them in
+  // place rather than skipping their conversion and then deleting them below.
+  const convertible = blocks.filter(block =>
+    !(block.tagName.toLowerCase() === 'li' && block.parentElement?.tagName.toLowerCase() === 'ul'),
+  );
+  if (convertible.length === 0) return false;
+
+  const firstBlock = convertible[0];
+  const firstList = firstBlock.tagName.toLowerCase() === 'li'
+    ? firstBlock.parentElement
+    : null;
+  const insertionPoint = firstList && /^(ul|ol)$/i.test(firstList.tagName)
+    ? firstList
+    : firstBlock;
+  const insertionParent = insertionPoint.parentNode;
+  if (!insertionParent) return false;
+
   const list = doc.createElement('ul');
-  const firstBlock = blocks[0];
-  for (const block of blocks) {
-    // Skip blocks already inside a <ul> (avoid double-wrapping).
-    if (block.parentElement?.tagName.toLowerCase() === 'ul') continue;
+  insertionParent.insertBefore(list, insertionPoint);
+  const previousLists = new Set<Element>();
+
+  for (const block of convertible) {
+    const previousList = block.tagName.toLowerCase() === 'li' ? block.parentElement : null;
+    if (previousList && /^(ul|ol)$/i.test(previousList.tagName)) previousLists.add(previousList);
+
     const li = doc.createElement('li');
     li.appendChild(doc.createTextNode('☐ '));
     while (block.firstChild) li.appendChild(block.firstChild);
     list.appendChild(li);
+    block.remove();
   }
-  // Insert the <ul> before the first selected block, then remove the
-  // original blocks (now empty and replaced by their <li> children in the list).
-  if (firstBlock.parentNode) {
-    firstBlock.parentNode.insertBefore(list, firstBlock);
-  }
-  for (const block of blocks) {
-    if (block.parentNode && block !== list) {
-      block.remove();
-    }
+
+  for (const previousList of previousLists) {
+    if (previousList.children.length === 0) previousList.remove();
   }
   return true;
 }

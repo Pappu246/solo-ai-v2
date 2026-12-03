@@ -28,6 +28,7 @@ const ALLOWED_PROPERTIES = new Set([
   'color',
   'background-color',
   'text-align',
+  'text-indent',
   'vertical-align',
   'line-height',
   'margin',
