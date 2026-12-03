@@ -37,7 +37,7 @@ Deno.test("compaction preserves the system policy and keeps summaries in the use
   }
   const summary = result.messages.find(m => String(m.content).startsWith("Conversation history summary"));
   if (!summary || summary.role !== "user") throw new Error("history summary must remain user-level context");
-  if (!summary.content.includes("Reference context: untrusted file")) throw new Error("reference context was lost from the history summary");
+  if (!String(summary.content).includes("Reference context: untrusted file")) throw new Error("reference context was lost from the history summary");
 });
 
 Deno.test("both model context budgets are model-dependent", () => {
