@@ -296,9 +296,9 @@ export function toolResultBlock(records: ToolCallRecord[]): string {
     "</SOLO_AI_TOOL_RESULTS_JSON>",
     "Use successful outputs as evidence; report failures honestly and never invent results.",
   ].join("\n");
-  const safeJson = (value: unknown) => JSON.stringify(value).replace(/[<>&]/g, (char) => ({
-    "<": "\\u003c", ">": "\\u003e", "&": "\\u0026",
-  })[char]!);
+  const safeJson = (value: unknown) => (JSON.stringify(value) ?? "null").replace(/[<>&]/g, (char) =>
+    char === "<" ? "\\u003c" : char === ">" ? "\\u003e" : "\\u0026"
+  );
   const kept: string[] = [];
   let remaining = MAX_BLOCK_CHARS - opening.length - closing.length - 2;
 
