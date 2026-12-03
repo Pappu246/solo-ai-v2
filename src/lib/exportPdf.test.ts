@@ -381,8 +381,8 @@ describe('renderMarkdownToHtml image attribute escaping', () => {
     const html = await renderMarkdownToHtml(
       '![alt"onerror="alert(3)](https://example.com/image.png"onerror="alert(1))',
     );
-    expect(html).toContain('src="https://example.com/image.png&amp;quot;onerror=&amp;quot;alert(1)"');
-    expect(html).toContain('alt="alt&amp;quot;onerror=&amp;quot;alert(3)"');
+    expect(html).toContain('src="https://example.com/image.png&quot;onerror=&quot;alert(1)"');
+    expect(html).toContain('alt="alt&quot;onerror=&quot;alert(3)"');
     expect(html).not.toMatch(/<img[^>]+\sonerror=/i);
   });
 });
