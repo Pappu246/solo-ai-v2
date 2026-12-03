@@ -11,9 +11,9 @@
  *  - the whole loop runs under a wall-clock deadline (AGENT_DEADLINE_MS,
  *    default 15s, hard max 30s) and each provider call has its own timeout;
  *  - tool calls themselves are budgeted by `ToolSession` (Phase 6);
- *  - tool outputs are injected into the system prompt as a numbered block —
- *    the browser only ever sees the normal streamed answer, so a failing
- *    agent loop degrades to a plain answer instead of a broken stream.
+ *  - tool outputs are returned as a bounded, JSON-encoded user-role evidence
+ *    message with an explicit trust boundary — the browser only ever sees the
+ *    normal streamed answer, so a failing agent loop degrades to a plain answer.
  *
  * Everything is dependency-injected (env, fetchImpl) so the offline test
  * suite is deterministic.
@@ -57,7 +57,7 @@ export interface AgentResult {
   rounds: number;
   /** Tool call records (successes and failures) in call order. */
   records: ToolCallRecord[];
-  /** Numbered tool-result block to append to the system prompt ("" if none). */
+  /** Bounded JSON evidence block to append as a separate user-role message ("" if none). */
   block: string;
   /** Wall-clock time spent in the loop. */
   durationMs: number;
@@ -309,17 +309,31 @@ export function toolResultBlock(records: ToolCallRecord[]): string {
     const separator = kept.length ? 1 : 0;
     const room = remaining - separator;
     let encoded = safeJson(row);
-    if (encoded.length > room && typeof row.output === "string") {
-      const marker = "…[truncated]";
-      const fixed = safeJson({ ...row, output: "" }).length;
-      row.output = row.output.slice(0, Math.max(0, room - fixed - marker.length)) + marker;
-      encoded = safeJson(row);
-    }
-    if (encoded.length > room && typeof row.error === "string") {
-      const marker = "…[truncated]";
-      const fixed = safeJson({ ...row, error: "" }).length;
-      row.error = row.error.slice(0, Math.max(0, room - fixed - marker.length)) + marker;
-      encoded = safeJson(row);
+    if (encoded.length > room) {
+      const field: "output" | "error" | null =
+        typeof row.output === "string" ? "output" : typeof row.error === "string" ? "error" : null;
+      if (field) {
+        const original = row[field] as string;
+        const marker = "…[truncated]";
+        let low = 0, high = original.length, best: string | null = null;
+        // Binary search against the encoded length so escaping cannot push a
+        // truncated hostile result over the hard block cap.
+        while (low <= high) {
+          const mid = Math.floor((low + high) / 2);
+          const candidate = original.slice(0, mid) + marker;
+          const candidateLength = safeJson({ ...row, [field]: candidate }).length;
+          if (candidateLength <= room) {
+            best = candidate;
+            low = mid + 1;
+          } else {
+            high = mid - 1;
+          }
+        }
+        if (best !== null) {
+          row[field] = best;
+          encoded = safeJson(row);
+        }
+      }
     }
     if (encoded.length > room) break;
     kept.push(encoded);
