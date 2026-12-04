@@ -32,10 +32,9 @@ import { useUrlRoute } from './hooks/useUrlRoute';
 import type { MemoryDraft } from './components/memory/MemoryEditor';
 import {
   SettingsPanel, SearchPalette, FileDetailDialog, FilePickerDialog, FilesView, PdfTool, StudyView, MemoryView, MemoryEditor,
-  ProjectView, ProjectDialog, LazyDialog, LazyView,
+  ProjectView, ProjectDialog, LiveVoice, LazyDialog, LazyView,
 } from './lazyViews';
 import { prefetchLazyViews } from './lazyLoaders';
-import { LiveVoice } from './components/chat/LiveVoice';
 import { ConfirmDialog, Logo, ToastProvider, useToast } from './components/ui';
 
 const SIDEBAR_KEY = 'solo-ai-sidebar-collapsed';
@@ -492,16 +491,18 @@ function Shell() {
         </main>
       </div>
 
-      <LiveVoice
-        open={liveVoice}
-        onClose={() => setLiveVoice(false)}
-        voiceLanguage={settings.voice_language}
-        rate={settings.tts_rate}
-        messages={chat.messages}
-        isGenerating={chat.isGenerating}
-        onSend={text => chatSend(text)}
-        onStopGeneration={chat.stopGeneration}
-      />
+      <LazyDialog open={liveVoice}>
+        <LiveVoice
+          open={liveVoice}
+          onClose={() => setLiveVoice(false)}
+          voiceLanguage={settings.voice_language}
+          rate={settings.tts_rate}
+          messages={chat.messages}
+          isGenerating={chat.isGenerating}
+          onSend={text => chatSend(text)}
+          onStopGeneration={chat.stopGeneration}
+        />
+      </LazyDialog>
 
       <LazyDialog open={settingsOpen}>
       <SettingsPanel
