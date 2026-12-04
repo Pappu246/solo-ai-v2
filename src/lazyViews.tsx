@@ -15,6 +15,7 @@ export const MemoryView = lazy(() => loaders.memoryView().then(m => ({ default: 
 export const MemoryEditor = lazy(() => loaders.memoryEditor().then(m => ({ default: m.MemoryEditor })));
 export const ProjectView = lazy(() => loaders.project().then(m => ({ default: m.ProjectView })));
 export const ProjectDialog = lazy(() => loaders.projectDialog().then(m => ({ default: m.ProjectDialog })));
+export const LiveVoice = lazy(() => loaders.liveVoice().then(m => ({ default: m.LiveVoice })));
 
 /** Renders a lazy dialog only after its first open; afterwards it stays mounted like before. */
 export function LazyDialog({ open, children }: { open: boolean; children: ReactNode }) {
