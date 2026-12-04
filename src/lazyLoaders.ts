@@ -15,7 +15,6 @@ export const loaders = {
   memoryEditor: () => import('./components/memory/MemoryEditor'),
   project: () => import('./components/projects/ProjectView'),
   projectDialog: () => import('./components/projects/ProjectDialog'),
-  liveVoice: () => import('./components/chat/LiveVoice'),
 };
 
 /**
