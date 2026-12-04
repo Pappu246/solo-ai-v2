@@ -150,7 +150,8 @@ Deno.serve(async (req) => {
     const ctx = parseContext(body?.context),
       requested = typeof body?.model === "string" ? body.model : "",
       auto = body?.autoRoute !== false;
-    const estTokens = Math.ceil((total + contextPrompt(ctx).length) / 4);
+    const promptContext = contextPrompt(ctx);
+    const estTokens = Math.ceil((total + promptContext.length) / 4);
     let route = "conversation", selected = requested;
     if (!selected && auto) {
       route = images.length ? "vision" : classifyRoute(String(messages.at(-1)?.content));
@@ -178,7 +179,11 @@ Deno.serve(async (req) => {
       return fail(req, "images_unsupported", userMessage("images_unsupported"), 400, id);
     }
     const bounded = buildModelContext(
-      [{ role: "system", content: SYSTEM_PROMPT + languagePrompt(body?.reply_language) + contextPrompt(ctx) }, ...messages],
+      [
+        { role: "system", content: SYSTEM_PROMPT + languagePrompt(body?.reply_language) },
+        ...(promptContext ? [{ role: "user" as const, content: promptContext }] : []),
+        ...messages,
+      ],
       model,
     );
     log(id, "context_built", {
@@ -256,8 +261,7 @@ Deno.serve(async (req) => {
           durationMs: agentResult.durationMs,
         });
         if (agentResult.block) {
-          const sys = bounded.messages[0];
-          bounded.messages[0] = { ...sys, content: `${String(sys.content)}${agentResult.block}` };
+          bounded.messages.push({ role: "user", content: agentResult.block });
         }
       } catch (e) {
         log(id, "agent_loop_failure", { error: e instanceof Error ? e.name : "unknown" });
@@ -311,8 +315,7 @@ Deno.serve(async (req) => {
     };
     const [decision, webSources] = await Promise.all([decisionTask(), researchTask()]);
     if (webSources.length) {
-      const sys = bounded.messages[0];
-      bounded.messages[0] = { ...sys, content: `${String(sys.content)}${sourcesPromptBlock(webSources)}` };
+      bounded.messages.push({ role: "user", content: sourcesPromptBlock(webSources) });
     }
     let stream: ModelStream;
     try {

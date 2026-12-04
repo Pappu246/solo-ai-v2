@@ -41,7 +41,8 @@ const EMAIL = process.env.SMOKE_USER_EMAIL?.trim() || '';
 const PASSWORD = process.env.SMOKE_USER_PASSWORD || '';
 const FORBIDDEN = (process.env.SMOKE_FORBIDDEN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
 const GENERATION_TIMEOUT_MS = Number(process.env.SMOKE_STUDY_GENERATION_TIMEOUT_MS || 9 * 60_000);
-const HISTORY_KEY = 'solo-ai-study-packs';
+const HISTORY_PREFIX = 'solo-ai-study-packs:user:';
+const LEGACY_HISTORY_KEY = 'solo-ai-study-packs';
 
 interface StoredEntry {
   key: string;
@@ -91,9 +92,13 @@ async function enforceGenerationBudget(page: Page, budget: number) {
 }
 
 async function readHistory(page: Page): Promise<StoredEntry[]> {
-  return page.evaluate((key) => {
-    try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; }
-  }, HISTORY_KEY);
+  return page.evaluate(({ prefix, legacyKey }) => {
+    // This production smoke uses a fresh browser context. Exactly one scoped
+    // cache must exist, and the old cross-account global key must be gone.
+    const keys = Object.keys(localStorage).filter((key) => key.startsWith(prefix));
+    if (keys.length !== 1 || localStorage.getItem(legacyKey) !== null) return [];
+    try { return JSON.parse(localStorage.getItem(keys[0]) || '[]'); } catch { return []; }
+  }, { prefix: HISTORY_PREFIX, legacyKey: LEGACY_HISTORY_KEY });
 }
 
 test('authenticated YouTube Study generation, history persistence and reopen (production)', async ({ page }) => {

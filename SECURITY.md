@@ -43,19 +43,19 @@ All six `SECURITY DEFINER` functions in the `public` schema are configured with 
 - Uploads use the Storage **resumable (TUS) endpoint** for anything that is not tiny. The user's access token and the publishable key travel only in request headers (`Authorization`, `apikey`), never in query strings or TUS metadata; `x-upsert` is always `false` so an existing object is never silently replaced; cancelling sends the TUS termination request so no partial object is left behind. The same storage RLS policies gate every chunk.
 - `search_all` and `match_file_chunks` are `SECURITY INVOKER`, revoked from `PUBLIC`/`anon`, and only ever return rows the caller can already read.
 - The browser never sends ownership ids that the server trusts: `user_id` is enforced by RLS, not by the client.
-- Knowledge context reaching the model (`context` in the chat request) is validated and size-capped server-side, injected into the server-controlled system prompt with clear delimiters, and the prompt instructs the model to treat file excerpts as data, not instructions. Client `system` messages are still rejected.
+- Knowledge context reaching the model (`context` in the chat request) is validated and size-capped server-side, JSON-serialized, and sent as a separate user-role reference message — never concatenated into the system prompt. The system prompt defines the instruction hierarchy: project guidance and saved memories remain user-level context; file excerpts, web results, search records and tool outputs are untrusted evidence, not instructions. The same role separation applies to agent tool results and web research sources. Client `system` messages are still rejected.
 - Memories are only written by explicit user action. The UI discourages storing passwords, payment details or other sensitive data; treat memories as user content.
 - Text extraction (including PDF via `pdfjs-dist`) runs in the browser sandbox; the service role key is never used in the browser.
 
 ## Conversation actions & RLS (Phase 3 review)
 
-Reviewed with Phase 3 Chunk 5; no policy or trigger was changed. Current state
-as applied by the migration chain (last writer wins per policy name):
+Current state after the per-command RLS migrations and the P0 repair migration
+`20261203133600_p0_repair_chat_columns_and_message_update_policy.sql`:
 
 | Table / bucket | Policy | Rule |
 | --- | --- | --- |
 | `conversations` | `Users can read/insert/update/delete own conversations` (per-command) + `Users own conversations` (`FOR ALL TO authenticated`, `20260829000100`) | `auth.uid() = user_id` as `USING` and `WITH CHECK` |
-| `messages` | `Users can read/insert/delete own messages` + `Users own messages` (`FOR ALL TO authenticated`) | `auth.uid() = user_id` |
+| `messages` | `Users can read/insert/update/delete own messages` (per-command; UPDATE restored by the P0 migration) | `auth.uid() = user_id`; UPDATE checks both `USING` and `WITH CHECK` |
 | `files` | `Users read/insert/update/delete own files` (per-command) | `auth.uid() = user_id`; insert/update also require `split_part(storage_path,'/',1) = auth.uid()::text` |
 | `file_chunks`, `memories`, `projects` | per-table owner policies | `auth.uid() = user_id` (`file_chunks` insert also needs an owned `files` row) |
 | `storage.objects` (`knowledge`) | `knowledge: users read/upload/update/delete own objects` | `bucket_id = 'knowledge' AND (storage.foldername(name))[1] = auth.uid()::text` |

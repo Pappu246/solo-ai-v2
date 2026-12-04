@@ -64,6 +64,14 @@ function Shell() {
   const { settings, updateSettings, resetSettings } = useSettings(user);
   const { toast } = useToast();
 
+  // The legacy Study key had no owner. Purge it once an authenticated account is known;
+  // future history reads and writes are namespaced by this user id.
+  useEffect(() => {
+    if (!user?.id) return;
+    // Old Study history has no stored owner, so it cannot be safely assigned.
+    try { window.localStorage.removeItem('solo-ai-study-packs'); } catch { /* storage may be unavailable */ }
+  }, [user?.id]);
+
   // ── Phase 2 data ───────────────────────────────────────────────────────────
   const projectsCtl = useProjects(user);
   const memoriesCtl = useMemories(user);
@@ -418,7 +426,7 @@ function Shell() {
         )}
 
         {view.kind === 'study' && (
-          <LazyView><StudyView /></LazyView>
+          <LazyView><StudyView key={user?.id ?? 'signed-out'} userId={user?.id ?? null} /></LazyView>
         )}
 
         {view.kind === 'memory' && (
