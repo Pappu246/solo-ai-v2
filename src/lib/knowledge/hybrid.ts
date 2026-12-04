@@ -40,12 +40,21 @@ export function normalizeQuery(input: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/** Short identifiers that are meaningful in technical queries and chunks. */
+export const SHORT_TECHNICAL_TERMS = new Set([
+  'c', 'r', 'ai', 'ml', 'dl', 'db', 'os', 'ui', 'ux', 'ip',
+  'sql', 'api', 'cpu', 'gpu', 'ram', 'ssd', 'hdd', 'oop', 'dsa',
+  'nlp', 'llm', 'rag', 'jwt', 'tls', 'css', 'xml', 'php', 'js',
+  'ts', 'dns', 'json', 'csv', 'cli', 'gui', 'ide', 'rom', 'bios',
+  'iot', 'vr', 'ar', 'xss', 'csrf', 'orm',
+]);
+
 /** Deduplicated content terms of a query (order preserved, capped). */
 export function terms(input: string, max = 24): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const word of normalizeQuery(input).split(' ')) {
-    if (word.length < 3 || word.length > 40 || /^\d+$/.test(word)) continue;
+    if ((word.length < 3 && !SHORT_TECHNICAL_TERMS.has(word)) || word.length > 40 || /^\d+$/.test(word)) continue;
     if (seen.has(word)) continue;
     seen.add(word);
     out.push(word);
