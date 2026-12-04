@@ -181,7 +181,7 @@ export async function retrieveKnowledge(input: RetrieveInput): Promise<Retrieved
   merged.push(...openingCandidates);
 
   // Stage: rerank (blend fused rank with query-term coverage / phrase match).
-  const reranked = rerankChunks(input.query, merged);
+  const reranked = rerankChunks(input.query, merged, keywords);
 
   // Rank: attached files first, then reranked score, then document order.
   const ranked = [...reranked].sort((a, b) =>
