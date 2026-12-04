@@ -312,6 +312,19 @@ describe('knowledge retrieval', () => {
     expect(result.chunks[0].chunk_index).toBe(1);
   });
 
+  it('retrieves C++ notes through the normal file-chunk search path', async () => {
+    const cpp = await fileService.upload(
+      textFile('cpp-notes.txt', 'C++ pointers refer to objects and support explicit memory management.'),
+      { userId: ALICE.id },
+    );
+
+    const result = await retrieveKnowledge({ query: 'C++ pointers', files: [cpp] });
+
+    expect(result.chunks).toHaveLength(1);
+    expect(result.chunks[0].file_id).toBe(cpp.id);
+    expect(result.chunks[0].content).toContain('C++ pointers');
+  });
+
   it('sends no file context when nothing is relevant (never "all files")', async () => {
     const { revenue, recipes } = await seed();
     const res = await retrieveKnowledge({ query: 'Write a haiku about autumn leaves', files: [revenue, recipes] });
