@@ -32,7 +32,6 @@ describe('prefetchLazyViews', () => {
     const memoryEditor = vi.spyOn(loaders, 'memoryEditor').mockImplementation(resolvedLoader);
     const project = vi.spyOn(loaders, 'project').mockImplementation(resolvedLoader);
     const projectDialog = vi.spyOn(loaders, 'projectDialog').mockImplementation(resolvedLoader);
-    const liveVoice = vi.spyOn(loaders, 'liveVoice').mockImplementation(resolvedLoader);
 
     prefetchLazyViews();
 
@@ -46,7 +45,7 @@ describe('prefetchLazyViews', () => {
     expect(search).toHaveBeenCalledOnce();
     for (const loader of [
       fileDetail, filePicker, files, pdf, study, memoryView, memoryEditor,
-      project, projectDialog, liveVoice,
+      project, projectDialog,
     ]) {
       expect(loader).not.toHaveBeenCalled();
     }
