@@ -130,7 +130,7 @@ BEGIN
   WHERE id = 'bbbbbbbb-0000-4000-8000-000000000002';
   GET DIAGNOSTICS affected = ROW_COUNT;
   IF affected <> 0 THEN
-    RAISE EXCEPTION 'owner must not update another account\'s message';
+    RAISE EXCEPTION 'owner must not update another account''s message';
   END IF;
 
   BEGIN
@@ -152,7 +152,7 @@ BEGIN
     RAISE EXCEPTION 'owner update did not persist';
   END IF;
   IF (SELECT content FROM public.messages WHERE id = 'bbbbbbbb-0000-4000-8000-000000000002') <> 'before-b' THEN
-    RAISE EXCEPTION 'cross-account update changed another user\'s message';
+    RAISE EXCEPTION 'cross-account update changed another user''s message';
   END IF;
   IF (SELECT user_id FROM public.messages WHERE id = 'aaaaaaaa-0000-4000-8000-000000000001')
        <> '11111111-1111-4111-8111-111111111111'::uuid THEN
