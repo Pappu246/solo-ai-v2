@@ -37,6 +37,11 @@ describe('query normalization', () => {
     expect(terms('index index tuning 2024')).toEqual(['index', 'tuning']);
     expect(terms('a to of')).toEqual([]);
   });
+
+  it('keeps allow-listed short technical terms on both query and chunk sides', () => {
+    expect(terms('C++ pointers R language')).toEqual(['c', 'pointers', 'r', 'language']);
+    expect(terms('I am a')).toEqual([]);
+  });
 });
 
 describe('embeddings (local, free, deterministic)', () => {
