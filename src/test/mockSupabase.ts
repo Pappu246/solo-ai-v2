@@ -174,7 +174,7 @@ export function createMockSupabase(opts: { userId?: string | null } = {}) {
   });
 
   // ── RPCs (approximate the SQL functions over the in-memory rows) ───────────
-  const tokens = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 2);
+  const tokens = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const rpc = vi.fn((name: string, args: Row) => {
     const run = async () => {
       if (!user) return { data: null, error: { code: '42501', message: 'permission denied', details: null, hint: null } };
