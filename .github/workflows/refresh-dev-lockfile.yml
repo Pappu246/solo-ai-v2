@@ -20,10 +20,22 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Regenerate lockfile and apply compatible security fixes
+      - name: Resolve manifest and overrides into package-lock
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Print npm resolver diagnostics after lockfile generation failure
+        if: failure()
         run: |
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-          npm audit fix --package-lock-only --ignore-scripts --no-fund
+          latest_log="$(ls -t /home/runner/.npm/_logs/*debug-0.log | head -n 1)"
+          echo "NPM_DEBUG_LOG=$latest_log"
+          tail -n 180 "$latest_log"
+      - name: Apply compatible audit fixes
+        run: npm audit fix --package-lock-only --ignore-scripts --no-fund
+      - name: Print npm audit-fix diagnostics
+        if: failure()
+        run: |
+          latest_log="$(ls -t /home/runner/.npm/_logs/*debug-0.log | head -n 1)"
+          echo "NPM_DEBUG_LOG=$latest_log"
+          tail -n 180 "$latest_log"
       - name: Print full dependency audit summary
         run: |
           npm audit --json > "$RUNNER_TEMP/audit.json" || true
