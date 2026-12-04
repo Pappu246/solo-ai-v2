@@ -1,6 +1,6 @@
-import { renderMarkdownToHtml, escapeHtml } from './exportPdf';
+import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFragmentMarkers } from './exportPdf';
 
-export type PdfPage = 'a4' | 'letter';
+export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
 export type PdfFont = 'sans' | 'serif' | 'mono';
 
 export interface PdfTemplate {
@@ -10,6 +10,8 @@ export interface PdfTemplate {
   font: PdfFont;
   /** Accent colour used for the title rule, headings and links. */
   accent: string;
+  /** Page orientation. Defaults to portrait when omitted. */
+  orientation?: 'portrait' | 'landscape';
   title?: string;
   subtitle?: string;
   footer?: string;
@@ -24,10 +26,9 @@ export const PDF_FONTS: { id: PdfFont; label: string }[] = [
 export const PDF_PAGES: { id: PdfPage; label: string }[] = [
   { id: 'a4', label: 'A4' },
   { id: 'letter', label: 'Letter' },
+  { id: 'a3', label: 'A3' },
+  { id: 'legal', label: 'Legal' },
 ];
-
-/** Screen width (px at 96dpi) of each page, used to size the render canvas. */
-export const PAGE_WIDTH_PX: Record<PdfPage, number> = { a4: 794, letter: 816 };
 
 const FONT_STACK: Record<PdfFont, string> = {
   sans: "system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans Devanagari', 'Nirmala UI', Mangal, Arial, sans-serif",
@@ -36,9 +37,16 @@ const FONT_STACK: Record<PdfFont, string> = {
 };
 
 export function buildDocumentCss(t: PdfTemplate): string {
-  const size = t.page === 'letter' ? '8.5in 11in' : 'A4';
+  const PAGE_SIZES: Record<PdfPage, string> = {
+    a4: 'A4',
+    letter: '8.5in 11in',
+    a3: 'A3',
+    legal: '8.5in 14in',
+  };
+  const size = PAGE_SIZES[t.page];
+  const orient = t.orientation === 'landscape' ? ' landscape' : '';
   return `
-@page { size: ${size}; margin: ${t.margin}mm; }
+@page { size: ${size}${orient}; margin: ${t.margin}mm; }
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body {
@@ -72,7 +80,8 @@ thead { display: table-header-group; }
 tr, img, pre, blockquote { break-inside: avoid; }
 img { max-width: 100%; height: auto; }
 hr { border: 0; border-top: 1px solid #ccc; margin: 12pt 0; }
-.katex-display { margin: 8pt 0; overflow: hidden; }
+/* overflow stays visible: KaTeX clips wide display math itself; hiding it here would silently cut long equations. */
+.katex-display { margin: 8pt 0; }
 .doc-footer { color: #888; font-size: 8.5pt; margin-top: 18pt; padding-top: 6pt; border-top: 1px solid #eee; }
 `;
 }
@@ -89,7 +98,10 @@ export async function buildDocumentBodyHtml(
     `<h1 class="doc-title">${escapeHtml(title)}</h1>` +
     (template.subtitle ? `<p class="doc-subtitle">${escapeHtml(template.subtitle)}</p>` : '') +
     `<div class="doc-rule"></div>`;
-  const content = body ? `<div class="body">${await renderMarkdownToHtml(body)}</div>` : '';
+  const renderedBody = body ? await renderMarkdownToHtml(body) : '';
+  // Drop a leading H1 that repeats the title so the title is never printed
+  // twice at the top of the document.
+  const content = body ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
   const footer = template.footer
     ? `<div class="doc-footer">${escapeHtml(template.footer)}</div>`
     : '';
@@ -105,13 +117,132 @@ export async function buildDocumentHtml(
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
   const css = katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(katexCssUrl)}">` : '';
-  const body = await buildDocumentBodyHtml(markdown, template, lang);
+  // Render Mermaid diagrams to SVG data URLs so the preview matches the PDF.
+  const withDiagrams = await replaceMermaidBlocks(markdown);
+  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
   return `<!doctype html><html lang="${escapeHtml(lang)}"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>${css}<style>${buildDocumentCss(template)}</style></head><body>${body}</body></html>`;
 }
 
 /** Turn a title into a safe file name. */
 export function documentFilename(title: string, ext = 'pdf'): string {
   return `${(title || 'document').replace(/\s+/g, '-').replace(/[^\w.-]+/g, '').replace(/^-+|-+$/g, '') || 'document'}.${ext}`;
+}
+
+/**
+ * Inject subtle page-boundary guides into a preview document.
+ *
+ * The PDF paginates at a content height of (page height − 2×margin), so the
+ * preview marks each of those intervals so page boundaries are visible
+ * without a second renderer. The guide is a short dashed tick on the LEFT
+ * EDGE only — it never spans the content area, so no guide line can ever
+ * cross ordinary text. The guide is a pure CSS overlay
+ * (pointer-events: none, aria-hidden) and does not alter document content;
+ * the printed/PDF output never receives it.
+ */
+export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number, orientation: 'portrait' | 'landscape' = 'portrait'): string {
+  const dims = pageDimsMm(page, orientation);
+  const contentHeightMm = dims.height - 2 * marginMm;
+  const intervalPx = Math.round(contentHeightMm * (96 / 25.4));
+  const guide = `<style>
+body { position: relative; }
+.pdf-page-guides { position: absolute; left: 0; top: 0; width: 0; height: 0;
+  pointer-events: none; z-index: 5; }
+.pdf-page-guides span { position: absolute; left: 0; width: 7px;
+  border-left: 1px dashed #d1d5db; }
+</style><div class="pdf-page-guides" aria-hidden="true">${Array.from(
+    { length: Math.ceil(100000 / intervalPx) },
+    (_v, i) => `<span style="top:${(i + 1) * intervalPx}px"></span>`,
+  ).join('')}</div>`;
+  return html.replace('</body>', `${guide}</body>`);
+}
+
+/**
+ * Resolve the KaTeX stylesheet URL for the current document.
+ *
+ * KaTeX ships its CSS as a Vite asset; importing it with `?url` gives the
+ * built URL. Returns undefined when the import fails (math then renders as
+ * plain text rather than breaking the document).
+ */
+export async function loadKatexCssUrl(): Promise<string | undefined> {
+  try {
+    return new URL((await import('katex/dist/katex.min.css?url')).default, window.location.href).href;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Normalize text for title-vs-heading comparison: decode entities, drop tags
+ * (with separator), collapse whitespace and case.
+ */
+function normalizeForCompare(s: string): string {
+  return decodeHtmlEntities(s)
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Remove a leading `<h1>` from the rendered body when its text is the same
+ * as the document title — the title block already renders it, so keeping the
+ * heading would duplicate it at the top of the document. Only an exact
+ * (normalized) match is removed; a different first heading always stays.
+ */
+function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
+  const normalizedTitle = normalizeForCompare(title);
+  if (!normalizedTitle) return bodyHtml;
+  // The title block already renders the title, so a leading heading that
+  // repeats it (h1 from `#`, h2 from `##`, etc.) would duplicate it at the
+  // top of the document. Strip any matching leading heading level.
+  const m = bodyHtml.match(/^\s*<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+  if (!m || normalizeForCompare(m[1]) !== normalizedTitle) return bodyHtml;
+  return bodyHtml.slice(m[0].length).replace(/^\s+/, '');
+}
+
+/**
+ * Truncate to at most `max` characters on a word boundary — never mid-word,
+ * so no half-word fragments (e.g. "Te") leak into the visible title.
+ */
+function truncateWords(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const cut = s.lastIndexOf(' ', max);
+  return (cut > 0 ? s.slice(0, cut) : s.slice(0, max)).trim();
+}
+
+/**
+ * Derive a document title from its content when the user leaves the title
+ * blank: the first markdown heading, then the first HTML heading, then the
+ * first non-empty line, truncated to a readable length.
+ *
+ * Pasted HTML (ChatGPT/web/Word copy, possibly wrapped in clipboard fragment
+ * markers) is handled carefully so raw markup never becomes the visible title:
+ *   - The first HTML heading's *text* is used — not the raw markup — so
+ *     adjacent elements never concatenate without separation.
+ *   - HTML entities are decoded (`&amp;` → `&`) so the title never shows
+ *     encoded markup.
+ *   - Truncation happens on a word boundary, never mid-word.
+ */
+export function deriveTitle(markdown: string, fallback = 'Document'): string {
+  const text = (markdown || '').trim();
+  if (!text) return fallback;
+
+  // Candidate sources, best first: markdown heading → HTML heading → first line.
+  const mdHeading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const markerStripped = stripClipboardFragmentMarkers(text);
+  const htmlHeading = markerStripped.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? text.split('\n').find(l => l.trim()) ?? '';
+
+  const clean = decodeHtmlEntities(candidate)
+    // Strip any remaining tags/comments. Tags become spaces so adjacent
+    // element text never concatenates without separation.
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    // Drop markdown emphasis/heading markers that leaked into the candidate.
+    .replace(/[#*_`>]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean ? truncateWords(clean, 80) : fallback;
 }
 
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
@@ -171,74 +302,20 @@ export async function replaceMermaidBlocks(markdown: string): Promise<string> {
 
 // ── Real PDF file generation ──────────────────────────────────────────────────
 
-/**
- * Render the document to a real, downloadable PDF file using html2canvas + jsPDF.
- * Works fully client-side (no server, no API key) and handles text, images and
- * Mermaid diagrams. Falls back to the browser print dialog if the PDF stack
- * cannot initialise.
- */
-export async function downloadPdf(
-  markdown: string,
-  template: PdfTemplate,
-  filename: string,
-  lang = 'en',
-): Promise<void> {
-  const withDiagrams = await replaceMermaidBlocks(markdown);
-  const body = await buildDocumentBodyHtml(withDiagrams, template, lang);
-  const css = buildDocumentCss(template);
-  const pageWidthPx = PAGE_WIDTH_PX[template.page];
+/** Physical page dimensions in millimetres (portrait). */
+export const PAGE_DIMS_MM: Record<PdfPage, { width: number; height: number }> = {
+  a4: { width: 210, height: 297 },
+  letter: { width: 215.9, height: 279.4 },
+  a3: { width: 297, height: 420 },
+  legal: { width: 215.9, height: 355.6 },
+};
 
-  const container = document.createElement('div');
-  container.style.cssText =
-    `position:fixed;left:-99999px;top:0;width:${pageWidthPx}px;` +
-    `padding:${template.margin}mm;background:#fff;color:#1a1a1a;`;
-  container.innerHTML = `<style>${css}</style>${body}`;
-  document.body.appendChild(container);
-
-  try {
-    const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
-      import('html2canvas'),
-      import('jspdf'),
-    ]);
-
-    // Wait for any images (uploaded or diagram) to finish loading.
-    await Promise.all(
-      [...container.querySelectorAll('img')].map(img =>
-        img.complete
-          ? Promise.resolve()
-          : new Promise<void>(res => { img.addEventListener('load', () => res(), { once: true }); img.addEventListener('error', () => res(), { once: true }); }),
-      ),
-    );
-
-    const canvas = await html2canvas(container, {
-      scale: 2,
-      useCORS: true,
-      allowTaint: false,
-      backgroundColor: '#ffffff',
-      logging: false,
-    });
-
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: template.page });
-    const pdfWidth = pdf.internal.pageSize.getWidth();
-    const pdfHeight = pdf.internal.pageSize.getHeight();
-    const imgWidth = pdfWidth;
-    const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-
-    let heightLeft = imgHeight;
-    let position = 0;
-    pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-    heightLeft -= pdfHeight;
-    while (heightLeft > 0) {
-      pdf.addPage();
-      position = heightLeft - imgHeight;
-      pdf.addImage(dataUrl, 'JPEG', 0, position, imgWidth, imgHeight);
-      heightLeft -= pdfHeight;
-    }
-    pdf.save(filename);
-  } finally {
-    container.remove();
-  }
+/** Effective page dimensions (mm) for a page size and orientation. */
+export function pageDimsMm(page: PdfPage, orientation: 'portrait' | 'landscape') {
+  const dims = PAGE_DIMS_MM[page];
+  return orientation === 'landscape'
+    ? { width: dims.height, height: dims.width }
+    : dims;
 }
 
 /**
