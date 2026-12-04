@@ -207,8 +207,13 @@ export interface RerankScore {
  * Free, deterministic reranker: blends the source rank (FTS or fused) with
  * query-term coverage and a verbatim-phrase bonus. No model required.
  */
-export function rerankScore(query: string, chunk: RankedChunk, sourceRank: number): RerankScore {
-  const q = terms(query);
+export function rerankScore(
+  query: string,
+  chunk: RankedChunk,
+  sourceRank: number,
+  queryTerms: string[] = terms(query),
+): RerankScore {
+  const q = queryTerms;
   const chunkTerms = new Set(terms(chunk.content, 200));
   const hits = q.filter(t => chunkTerms.has(t)).length;
   const coverage = q.length ? hits / q.length : 0;
@@ -223,9 +228,13 @@ export function rerankScore(query: string, chunk: RankedChunk, sourceRank: numbe
  * fused/source rank; the result keeps the same T shape with `rank` set to
  * the blended score, sorted best-first.
  */
-export function rerankChunks<T extends RankedChunk>(query: string, chunks: T[]): T[] {
+export function rerankChunks<T extends RankedChunk>(
+  query: string,
+  chunks: T[],
+  queryTerms: string[] = terms(query),
+): T[] {
   return chunks
-    .map(chunk => ({ chunk, scored: rerankScore(query, chunk, chunk.rank) }))
+    .map(chunk => ({ chunk, scored: rerankScore(query, chunk, chunk.rank, queryTerms) }))
     .sort((a, b) => b.scored.score - a.scored.score || a.chunk.chunk_index - b.chunk.chunk_index)
     .map(({ chunk, scored }) => ({ ...chunk, rank: scored.score }));
 }
