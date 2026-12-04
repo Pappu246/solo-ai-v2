@@ -42,6 +42,18 @@ const STOPWORDS = new Set([
   'get', 'got', 'make', 'made', 'know', 'think', 'want', 'need', 'use', 'using', 'used', 'one', 'two', 'up', 'down',
 ]);
 
+// Technical acronyms and language identifiers that are meaningful even when
+// they are shorter than the normal three-character keyword threshold.
+// Keep this allow-list narrow: admitting every one- or two-letter word causes
+// noisy retrieval and makes generic prompts look relevant.
+const SHORT_TECHNICAL_TERMS = new Set([
+  'c', 'r', 'ai', 'ml', 'dl', 'db', 'os', 'ui', 'ux', 'ip',
+  'sql', 'api', 'cpu', 'gpu', 'ram', 'ssd', 'hdd', 'oop', 'dsa',
+  'nlp', 'llm', 'rag', 'jwt', 'tls', 'css', 'xml', 'php', 'js',
+  'ts', 'dns', 'json', 'csv', 'cli', 'gui', 'ide', 'rom', 'bios',
+  'iot', 'vr', 'ar', 'xss', 'csrf', 'orm',
+]);
+
 /** Keywords worth searching for. Empty when the message carries no real signal. */
 export function extractKeywords(text: string, max = 12): string[] {
   const seen = new Set<string>();
@@ -50,7 +62,7 @@ export function extractKeywords(text: string, max = 12): string[] {
     .replace(/[`*_>#~]/g, ' ')
     .split(/[^\p{L}\p{N}]+/u);
   for (const w of words) {
-    if (w.length >= 3 && w.length <= 40 && !STOPWORDS.has(w) && !/^\d+$/.test(w)) {
+    if ((w.length >= 3 || SHORT_TECHNICAL_TERMS.has(w)) && w.length <= 40 && !STOPWORDS.has(w) && !/^\d+$/.test(w)) {
       seen.add(w);
       if (seen.size >= max) break;
     }
