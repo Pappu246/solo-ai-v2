@@ -42,7 +42,7 @@ describe('normalizeStandaloneSourceCountArtifacts', () => {
       '    Google Cloud Documentation+2',
       '',
       'After',
-    ].join('\\n');
+    ].join('\n');
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
   });
 
