@@ -34,6 +34,18 @@ describe('normalizeStandaloneSourceCountArtifacts', () => {
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
   });
 
+  it('leaves source-like text inside indented code blocks untouched', () => {
+    const input = [
+      'Before',
+      '',
+      '    globalreporting.org+1',
+      '    Google Cloud Documentation+2',
+      '',
+      'After',
+    ].join('\\n');
+    expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
+  });
+
   it('leaves source-like text inside fenced code blocks untouched', () => {
     const input = [
       'Before',
