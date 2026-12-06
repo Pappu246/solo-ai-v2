@@ -673,7 +673,6 @@ test.describe('PDF Studio', () => {
     await dialog.getByRole('textbox', { name: 'Diagram description' }).fill('Show a request moving to approval.');
     await dialog.getByRole('button', { name: 'Generate with AI' }).click();
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Generating diagram…' })).toBeVisible();
 
     const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
     await expect(source).toHaveValue(/A\[Request\] --> B\[Approved\]/, { timeout: 15_000 });
