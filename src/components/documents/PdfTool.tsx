@@ -12,6 +12,8 @@ import { useT, getLanguage } from '../../lib/i18n';
 import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
 import { stripClipboardFragmentMarkers, stripUnsafeHtmlElements } from '../../lib/exportPdf';
 import { htmlToMarkdown } from '../../lib/documentEdit';
+import { streamChat } from '../../lib/chat/stream';
+import { buildPdfEnhancementMessages, protectPdfEmbeddedImages, restorePdfEmbeddedImages, type PdfEnhancementMode } from '../../lib/pdfEnhancement';
 import {
   MAX_IMAGE_DATA_URL_CHARS,
   MAX_TOTAL_IMAGE_DATA_URL_CHARS,
@@ -150,6 +152,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [diagramEditor, setDiagramEditor] = useState<{ kind: DiagramKind; source: string } | null>(null);
   const [diagramError, setDiagramError] = useState('');
   const [diagramBusy, setDiagramBusy] = useState(false);
+  const [enhancementMode, setEnhancementMode] = useState<PdfEnhancementMode>('professional');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiDraft, setAiDraft] = useState<{ mode: PdfEnhancementMode; content: string } | null>(null);
   const mathTargetRef = useRef<HTMLElement | null>(null);
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -169,6 +174,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const genRef = useRef(0);
   const reservationsRef = useRef<Set<ImageReservation>>(new Set());
   const readersRef = useRef<Set<FileReader>>(new Set());
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   const inFlightTotal = useCallback(() => {
     let sum = 0;
@@ -788,6 +794,63 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
     setPreset('custom');
   };
 
+  const runAiEnhancement = async () => {
+    const original = textRef.current;
+    if (!original.trim()) {
+      toast({ title: tr('Add some text first.'), tone: 'error' });
+      return;
+    }
+    const protectedDoc = protectPdfEmbeddedImages(original);
+    if (protectedDoc.content.length > 48_000) {
+      toast({ title: tr('This document is too large for a single AI edit. Split it into shorter sections.'), tone: 'error' });
+      return;
+    }
+
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiBusy(true);
+    try {
+      const handle = await streamChat({
+        messages: buildPdfEnhancementMessages(protectedDoc.content, enhancementMode, getLanguage()),
+        model: null,
+        replyLanguage: getLanguage() === 'hi' ? 'Hindi' : 'English',
+        signal: controller.signal,
+      });
+      let generated = '';
+      for await (const delta of handle.deltas) generated += delta;
+      if (!generated.trim()) throw new Error(tr('The AI returned an empty document.'));
+      const restored = restorePdfEmbeddedImages(generated.trim(), protectedDoc.images);
+      if (controller.signal.aborted) return;
+      setAiDraft({ mode: enhancementMode, content: restored });
+      toast({ title: tr('AI draft ready'), description: tr('Review the changes before applying them.'), tone: 'success' });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+      toast({
+        title: tr('Could not improve the document.'),
+        description: error instanceof Error ? error.message : tr('Try again.'),
+        tone: 'error',
+      });
+    } finally {
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      setAiBusy(false);
+    }
+  };
+
+  const applyAiDraft = () => {
+    if (!aiDraft) return;
+    commitText(aiDraft.content);
+    if (!title.trim()) setTitle(deriveTitle(aiDraft.content, 'Document'));
+    setAiDraft(null);
+    toast({ title: tr('AI improvements applied'), tone: 'success' });
+  };
+
+  const cancelAiEnhancement = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiBusy(false);
+    setAiDraft(null);
+  };
+
   const applyPreset = (id: string) => {
     const selected = PDF_PRESETS.find(item => item.id === id);
     if (!selected) return;
@@ -1112,6 +1175,19 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
             <Button variant="ghost" size="sm" onClick={() => runInsert((doc, win) => insertTableAfter(doc, win))} leftIcon={<Plus className="w-3.5 h-3.5" />}>
               {tr('Insert table')}
             </Button>
+            <label className="inline-flex items-center gap-1.5 text-xs">
+              <span className="text-fg-subtle">{tr('AI edit')}</span>
+              <select aria-label={tr('AI improvement type')} value={enhancementMode} onChange={e => setEnhancementMode(e.target.value as PdfEnhancementMode)}
+                className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
+                <option value="proofread">{tr('Proofread')}</option>
+                <option value="professional">{tr('Professional')}</option>
+                <option value="structure">{tr('Improve structure')}</option>
+              </select>
+            </label>
+            <Button variant="ghost" size="sm" onClick={runAiEnhancement} disabled={aiBusy || !text.trim()} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
+              {aiBusy ? tr('Improving…') : tr('Improve with AI')}
+            </Button>
+            {aiBusy && <Button variant="ghost" size="sm" onClick={cancelAiEnhancement}>{tr('Cancel AI')}</Button>}
             <Button variant="ghost" size="sm" onClick={() => applyText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
               {tr('Insert sample')}
             </Button>
@@ -1226,6 +1302,28 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
               <Button variant="primary" size="sm" onClick={insertDiagram} disabled={diagramBusy || !diagramEditor.source.trim()}>
                 {diagramBusy ? tr('Validating…') : tr('Insert diagram')}
               </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AI suggestions are reviewed and applied explicitly; the source is unchanged until Apply. */}
+      {aiDraft && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Review AI changes')}>
+          <div className="w-full max-w-3xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <h3 className="text-sm font-semibold mb-1">{tr('Review AI improvements')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Your original document is unchanged until you apply this reviewed draft. You can edit the draft below first.')}</p>
+            <textarea
+              value={aiDraft.content}
+              onChange={e => setAiDraft(current => current ? { ...current, content: e.target.value } : current)}
+              aria-label={tr('AI revised document')}
+              rows={16}
+              spellCheck={false}
+              className="w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 font-mono text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setAiDraft(null)}>{tr('Keep original')}</Button>
+              <Button variant="primary" size="sm" onClick={applyAiDraft}>{tr('Apply improvements')}</Button>
             </div>
           </div>
         </div>
