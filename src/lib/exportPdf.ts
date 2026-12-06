@@ -501,9 +501,9 @@ function preSanitizeHtml(html: string): string {
 }
 
 /**
- * Clean the trailing `+N` counters that some copied AI/web citations append
- * to a standalone source label (for example `globalreporting.org+1` or
- * `Securities and Exchange Board of India+3`). These counters describe a
+ * Clean the trailing \`+N\` counters that some copied AI/web citations append
+ * to a standalone source label (for example \`globalreporting.org+1\` or
+ * \`Securities and Exchange Board of India+3\`). These counters describe a
  * collapsed source group in the originating chat UI; they are not part of the
  * source's name. Keep the human-readable label and render it as an attribution.
  *
@@ -512,17 +512,17 @@ function preSanitizeHtml(html: string): string {
  * - fenced code blocks, blockquotes, lists, headings and table rows are left
  *   untouched;
  * - a domain or a 3+ word title-cased source name is required;
- * - ordinary prose/math such as `increase by 1+1` is never rewritten.
+ * - ordinary prose/math such as \`increase by 1+1\` is never rewritten.
  *
  * The input text is not mutated; this normalization only affects rendered
  * export HTML, so the editor retains the original pasted source.
  */
 export function normalizeStandaloneSourceCountArtifacts(markdown: string): string {
-  const lines = String(markdown ?? '').split('\\n');
+  const lines = String(markdown ?? '').split('\n');
   let fence: { char: string; length: number } | null = null;
 
   return lines.map((line) => {
-    const fenceMarker = line.match(/^\\s{0,3}(`{3,}|~{3,})/);
+    const fenceMarker = line.match(/^\s{0,3}(\`{3,}|~{3,})/);
     if (fence) {
       if (fenceMarker && fenceMarker[1][0] === fence.char && fenceMarker[1].length >= fence.length) {
         fence = null;
@@ -536,22 +536,22 @@ export function normalizeStandaloneSourceCountArtifacts(markdown: string): strin
 
     // A source attribution is a plain standalone line, never a Markdown
     // structural line, quoted passage or inline code sample.
-    const match = line.match(/^(\\s{0,3})([^\\n]{2,120}?)\\s*\\+([1-9]\\d?)\\s*$/);
+    const match = line.match(/^(\s{0,3})([^\n]{2,120}?)\s*\+([1-9]\d?)\s*$/);
     if (!match) return line;
     const indent = match[1];
     const label = match[2].trim();
-    if (!label || /^(?:[#>*+|\\-]|\\d+[.)])/.test(label) || /[`<>]/.test(label)) return line;
+    if (!label || /^(?:[#>*+|\-]|\d+[.)])/.test(label) || /[\`<>]/.test(label)) return line;
 
-    const isDomain = /^(?:www\\.)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+\\.?$/i.test(label);
-    const words = label.split(/\\s+/);
+    const isDomain = /^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?$/i.test(label);
+    const words = label.split(/\s+/);
     const connectors = new Set(['and', 'of', 'the', 'for', 'in', 'on', 'at', 'to', 'by']);
     const isTitleCasedSource = words.length >= 3 && words.length <= 12 &&
       words.every((word) => connectors.has(word.toLowerCase()) ||
-        /^[A-Z][\\p{L}\\p{N}'’&().-]*$/u.test(word));
+        /^[A-Z][\p{L}\p{N}'’&().-]*$/u.test(word));
 
     if (!isDomain && !isTitleCasedSource) return line;
-    return `${indent}**Source:** ${label}`;
-  }).join('\\n');
+    return indent + '**Source:** ' + label;
+  }).join('\n');
 }
 
 export async function renderMarkdownToHtml(markdown: string): Promise<string> {
