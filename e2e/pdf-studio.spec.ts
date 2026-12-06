@@ -2270,7 +2270,7 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
     const rows = Array.from({ length: 85 }, (_, index) =>
-      \`| Metric \${index + 1} | A detailed description for row \${index + 1} that keeps the table readable | Reviewed |\`,
+      '| Metric ' + (index + 1) + ' | A detailed description for row ' + (index + 1) + ' that keeps the table readable | Reviewed |',
     ).join('\n');
     await editor(page).fill(
       '# Multi-page table\n\n'
