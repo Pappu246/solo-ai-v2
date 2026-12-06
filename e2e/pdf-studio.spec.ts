@@ -651,6 +651,39 @@ test.describe('PDF Studio', () => {
       .toBe('rgb(15, 118, 110)');
   });
 
+  test('AI diagram generation fills a reviewable Mermaid draft without auto-inserting it', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Diagram notes\n\nThe generated diagram is inserted only after review.');
+
+    await page.route('**/functions/v1/chat', route => route.fulfill({
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'X-Model-Used': 'mock-model',
+        'X-Model-Name': 'Mock Model',
+      },
+      body: 'data: {"choices":[{"delta":{"content":"flowchart LR\\n  A[Request] --> B[Approved]"}}]}\n\n'
+        + 'data: [DONE]\n\n',
+    }));
+
+    await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await dialog.getByRole('textbox', { name: 'Diagram description' }).fill('Show a request moving to approval.');
+    await dialog.getByRole('button', { name: 'Generate with AI' }).click();
+
+    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
+    await expect(source).toHaveValue(/A\[Request\] --> B\[Approved\]/, { timeout: 15_000 });
+    const fence = String.fromCharCode(96).repeat(3);
+    expect(await editor(page).inputValue()).not.toContain(fence + 'mermaid');
+
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    await expect.poll(async () => (await editor(page).inputValue()).includes(fence + 'mermaid')).toBe(true);
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body img')).toHaveCount(1, { timeout: 15_000 });
+  });
+
   test('diagram builder validates Mermaid source before inserting a diagram', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
