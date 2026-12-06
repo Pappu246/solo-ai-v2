@@ -1966,7 +1966,7 @@ test.describe('PDF Studio', () => {
       expect(html).toContain('example.org+2');
       expect(html).not.toContain('Securities and Exchange Board of India+3');
       expect(html).toContain('The arithmetic stays 1+1');
-      expect(html).toContain('Google Cloud Documentation+2');
+      expect(html).toContain('<strong>Source:</strong> Google Cloud Documentation');
     }).toPass({ timeout: 15_000 });
 
     const buffer = await printPdf(page);
