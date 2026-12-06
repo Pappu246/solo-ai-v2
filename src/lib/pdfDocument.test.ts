@@ -173,6 +173,27 @@ describe('buildDocumentBodyHtml title de-duplication', () => {
     expect(html).toContain('<h2>Quarterly Overview</h2>');
   });
 
+  it('skips empty rich-HTML spacer paragraphs before a duplicate title heading', async () => {
+    const source = '<div class="report"><p><br></p><p> &nbsp; </p><h1>Research &amp; Development</h1><p>Intro paragraph.</p></div>';
+    const html = await buildDocumentBodyHtml(source, {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Research & Development',
+    });
+
+    expect(html.match(/Research &amp; Development/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<h1[^>]*>Research &amp; Development<\\/h1>/);
+    expect(html).toContain('Intro paragraph.');
+  });
+
+  it('does not remove a matching heading when meaningful body text comes first', async () => {
+    const source = '<div class="report"><p>Intro before the title heading.</p><h1>Research &amp; Development</h1></div>';
+    const html = await buildDocumentBodyHtml(source, {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Research & Development',
+    });
+
+    expect(html).toContain('Intro before the title heading.');
+    expect(html).toMatch(/<h1[^>]*>Research &amp; Development<\\/h1>/);
+  });
+
   it('keeps a different first heading inside pasted HTML containers', async () => {
     const source = '<div class="report"><h1>Chapter One</h1><p>Body text.</p></div>';
     const html = await buildDocumentBodyHtml(source, {
