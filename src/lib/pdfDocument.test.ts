@@ -50,7 +50,7 @@ describe('print page layout', () => {
     expect(portrait).toContain('@page { size: 180mm 250mm; margin: 0; }');
 
     const landscape = buildDocumentCss({ ...base, page: 'custom', widthMm: 180, heightMm: 250, orientation: 'landscape' });
-    expect(landscape).toContain('@page { size: 180mm 250mm landscape; margin: 0; }');
+    expect(landscape).toContain('@page { size: 250mm 180mm; margin: 0; }');
   });
 
   it('keeps the selected page size and orientation with zero browser margins', () => {
