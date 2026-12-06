@@ -1709,6 +1709,36 @@ test.describe('PDF Studio', () => {
     }).toPass({ timeout: 15_000 });
   });
 
+  test('AI enhancement returns a reviewable draft and only changes the document after Apply', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Original Document\n\nThis are a rough draft.');
+
+    await page.route('**/functions/v1/chat', route => route.fulfill({
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'X-Model-Used': 'mock-model',
+        'X-Model-Name': 'Mock Model',
+      },
+      body: 'data: {"choices":[{"delta":{"content":"# Improved Document\\n\\nThis is a polished draft."}}]}\n\n'
+        + 'data: [DONE]\n\n',
+    }));
+
+    await page.getByRole('combobox', { name: 'AI improvement type' }).selectOption('proofread');
+    await page.getByRole('button', { name: 'Improve with AI' }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Review AI changes' });
+    await expect(dialog).toBeVisible({ timeout: 15_000 });
+    await expect(dialog.getByRole('textbox', { name: 'AI revised document' })).toContainText('This is a polished draft.');
+    expect(await editor(page).inputValue()).toContain('This are a rough draft.');
+
+    await dialog.getByRole('button', { name: 'Apply improvements' }).click();
+    await expect.poll(async () => editor(page).inputValue()).toContain('This is a polished draft.');
+    expect(await editor(page).inputValue()).not.toContain('This are a rough draft.');
+  });
+
   // ── Phase B.1: WYSIWYG editor acceptance ───────────────────────────────
 
   test('B1: no Download PDF button — Print is the only PDF output action', async ({ page, app }) => {
