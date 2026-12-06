@@ -44,7 +44,7 @@ describe('normalizeStandaloneSourceCountArtifacts', () => {
       '```',
       '',
       'After',
-    ].join('\\n');
+    ].join('\n');
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
   });
 });
