@@ -1,15 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, FileText, FileType2 } from 'lucide-react';
+import { Download, FileText, FileType2, FileOutput } from 'lucide-react';
 import { IconButton } from '../ui';
 import { useT } from '../../lib/i18n';
 
 interface Props {
   onMarkdown: () => void;
   onPdf: () => void;
+  onOpenPdfStudio?: () => void;
 }
 
 /** Export button with a small menu: Markdown file or PDF (via the print dialog). */
-export function ExportMenu({ onMarkdown, onPdf }: Props) {
+export function ExportMenu({ onMarkdown, onPdf, onOpenPdfStudio }: Props) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -32,6 +33,7 @@ export function ExportMenu({ onMarkdown, onPdf }: Props) {
       {open && (
         <div role="menu" aria-label={t('Export chat')} className="absolute right-0 top-full mt-1.5 z-40 w-56 p-1 rounded-xl border border-border bg-surface shadow-lg">
           <button type="button" role="menuitem" className={item} onClick={pick(onPdf)}><FileType2 className="w-4 h-4 text-fg-muted" aria-hidden="true" />{t('Save as PDF')}</button>
+          {onOpenPdfStudio && <button type="button" role="menuitem" className={item} onClick={pick(onOpenPdfStudio)}><FileOutput className="w-4 h-4 text-fg-muted" aria-hidden="true" />{t('Open in PDF Studio')}</button>}
           <button type="button" role="menuitem" className={item} onClick={pick(onMarkdown)}><FileText className="w-4 h-4 text-fg-muted" aria-hidden="true" />{t('Download Markdown (.md)')}</button>
         </div>
       )}
