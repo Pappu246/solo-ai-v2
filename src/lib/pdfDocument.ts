@@ -46,7 +46,17 @@ export function buildDocumentCss(t: PdfTemplate): string {
   const size = PAGE_SIZES[t.page];
   const orient = t.orientation === 'landscape' ? ' landscape' : '';
   return `
-@page { size: ${size}${orient}; margin: ${t.margin}mm; }
+@page { size: ${size}${orient}; margin: 0; }
+/* Browser-generated print headers/footers (title, URL, date and page count)
+   are suppressed by the zero page margin. Keep the document's chosen margin
+   inside the printable page instead, and repeat it on fragmented pages. */
+@media print {
+  .doc {
+    padding: ${t.margin}mm;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+}
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body {
