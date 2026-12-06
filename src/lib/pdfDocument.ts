@@ -49,9 +49,11 @@ export function buildDocumentCss(t: PdfTemplate): string {
     a3: 'A3',
     legal: '8.5in 14in',
   };
-  const orient = t.orientation === 'landscape' ? ' landscape' : '';
+  const orient = t.page !== 'custom' && t.orientation === 'landscape' ? ' landscape' : '';
   const size = t.page === 'custom'
-    ? `${clampPageDimension(t.widthMm, 210)}mm ${clampPageDimension(t.heightMm, 297)}mm`
+    ? t.orientation === 'landscape'
+      ? `${clampPageDimension(t.heightMm, 297)}mm ${clampPageDimension(t.widthMm, 210)}mm`
+      : `${clampPageDimension(t.widthMm, 210)}mm ${clampPageDimension(t.heightMm, 297)}mm`
     : PAGE_SIZES[t.page];
   return `
 @page { size: ${size}${orient}; margin: 0; }
