@@ -142,6 +142,29 @@ describe('buildDocumentBodyHtml title de-duplication', () => {
     expect(html).toContain('Body text.');
   });
 
+  it('removes a duplicate title heading nested inside pasted HTML containers', async () => {
+    const source = '<div class="report"><div class="content"><h1>Research &amp; Development</h1><p>Intro paragraph.</p><h2>Quarterly Overview</h2></div></div>';
+    const html = await buildDocumentBodyHtml(source, {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Research & Development',
+    });
+
+    expect(html).toContain('<h1 class="doc-title">Research &amp; Development</h1>');
+    expect(html.match(/Research &amp; Development/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<h1[^>]*>Research &amp; Development<\/h1>/);
+    expect(html).toContain('Intro paragraph.');
+    expect(html).toContain('<h2>Quarterly Overview</h2>');
+  });
+
+  it('keeps a different first heading inside pasted HTML containers', async () => {
+    const source = '<div class="report"><h1>Chapter One</h1><p>Body text.</p></div>';
+    const html = await buildDocumentBodyHtml(source, {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Project Report',
+    });
+
+    expect(html).toContain('<h1>Chapter One</h1>');
+    expect(html).toContain('Project Report');
+  });
+
   it('keeps a different first heading', async () => {
     const html = await buildDocumentBodyHtml('# Different Heading\n\nBody text.', {
       page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Doc Title',
