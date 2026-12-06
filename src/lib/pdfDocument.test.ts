@@ -122,7 +122,7 @@ describe('deriveTitle', () => {
 
 describe('buildDocumentBodyHtml preserves Markdown indentation', () => {
   it('keeps a leading indented code block as code instead of trimming it into prose', async () => {
-    const html = await buildDocumentBodyHtml('    const value = 1;\\n    console.log(value);\\n', {
+    const html = await buildDocumentBodyHtml('    const value = 1;\n    console.log(value);\n', {
       page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Code Sample',
     });
     expect(html).toContain('<pre><code');
