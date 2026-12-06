@@ -304,8 +304,10 @@ function stripCodeBlocksForTitle(markdown: string): string {
     kept.push(line);
   }
 
-  // HTML code samples can contain apparent heading tags too.
-  return kept.join('\n').replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, ' ');
+  // HTML comments and code-like elements can contain apparent heading tags too.
+  return kept.join('\n')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(pre|script|style|textarea|template|code)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
 }
 
 /**
