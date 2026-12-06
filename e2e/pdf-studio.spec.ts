@@ -335,6 +335,8 @@ async function printPdf(
   page: Page,
   opts: {
     format?: 'A4' | 'Letter' | 'A3' | 'Legal';
+    width?: string;
+    height?: string;
     landscape?: boolean;
     images?: Record<string, Buffer>;
     printBackground?: boolean;
@@ -409,10 +411,13 @@ async function printPdf(
   const pdfPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.pdf`);
   await printPage.pdf({
     path: pdfPath,
-    format: opts.format ?? 'A4',
+    format: opts.width && opts.height ? undefined : opts.format ?? 'A4',
+    width: opts.width,
+    height: opts.height,
     landscape: opts.landscape ?? false,
     printBackground: opts.printBackground ?? true,
     displayHeaderFooter: opts.displayHeaderFooter ?? false,
+    preferCSSPageSize: true,
   });
   await printPage.close();
   server.close();
@@ -1707,6 +1712,11 @@ test.describe('PDF Studio', () => {
       const html = await previewHtml(page);
       expect(html).toContain('@page { size: 250mm 180mm; margin: 0; }');
     }).toPass({ timeout: 15_000 });
+
+    const pdf = await printPdf(page);
+    const analysis = await analyzePdf(pdf);
+    expect(analysis.pages[0].sizePt.width).toBeCloseTo(250 * MM_TO_PT, 0);
+    expect(analysis.pages[0].sizePt.height).toBeCloseTo(180 * MM_TO_PT, 0);
   });
 
   test('AI enhancement returns a reviewable draft and only changes the document after Apply', async ({ page, app }) => {
