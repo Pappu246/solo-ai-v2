@@ -1719,6 +1719,33 @@ test.describe('PDF Studio', () => {
     expect(analysis.pages[0].sizePt.height).toBeCloseTo(180 * MM_TO_PT, 0);
   });
 
+  test('AI enhancement rejects a stale draft when the source changes while generation is running', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Original Document\n\nOriginal wording.');
+
+    let release!: () => void;
+    const responseGate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/functions/v1/chat', async route => {
+      await responseGate;
+      await route.fulfill({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+        body: 'data: {"choices":[{"delta":{"content":"# Stale AI Draft\\n\\nGenerated from the old source."}}]}\n\n'
+          + 'data: [DONE]\n\n',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Improve with AI' }).click();
+    await expect(page.getByRole('button', { name: 'Improving…' })).toBeVisible({ timeout: 10_000 });
+    await editor(page).fill('# User Edit\n\nThese new edits must not be overwritten.');
+    release();
+
+    await expect(page.getByRole('button', { name: 'Improving…' })).toBeHidden({ timeout: 15_000 });
+    await expect(editor(page)).toHaveValue(/These new edits must not be overwritten\\./);
+    await expect(page.getByRole('dialog', { name: 'Review AI changes' })).toHaveCount(0);
+  });
+
   test('AI enhancement returns a reviewable draft and only changes the document after Apply', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
