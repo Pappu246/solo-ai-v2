@@ -43,7 +43,7 @@ const FONT_STACK: Record<PdfFont, string> = {
 };
 
 export function buildDocumentCss(t: PdfTemplate): string {
-  const PAGE_SIZES: Record<PdfPage, string> = {
+  const PAGE_SIZES: Record<Exclude<PdfPage, 'custom'>, string> = {
     a4: 'A4',
     letter: '8.5in 11in',
     a3: 'A3',
