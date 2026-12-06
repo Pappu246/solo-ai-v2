@@ -254,8 +254,9 @@ function stripCodeBlocksForTitle(markdown: string): string {
  * samples. Pasted HTML and clipboard fragment markers are supported.
  */
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
-  const text = (markdown || '').trim();
-  if (!text) return fallback;
+  // Preserve leading whitespace: it distinguishes indented Markdown code blocks.
+  const text = markdown || '';
+  if (!text.trim()) return fallback;
 
   const markerStripped = stripClipboardFragmentMarkers(text);
   const titleSource = stripCodeBlocksForTitle(markerStripped);
