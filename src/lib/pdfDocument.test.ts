@@ -11,9 +11,19 @@ import {
   buildDocumentCss,
   deriveTitle,
   buildDocumentBodyHtml,
+  pageDimsMm,
 } from './pdfDocument';
 
 describe('page geometry', () => {
+  it('uses custom physical dimensions in portrait and landscape orientation', () => {
+    expect(pageDimsMm('custom', 'portrait', { width: 180, height: 250 })).toEqual({ width: 180, height: 250 });
+    expect(pageDimsMm('custom', 'landscape', { width: 180, height: 250 })).toEqual({ width: 250, height: 180 });
+  });
+
+  it('clamps custom dimensions to safe physical bounds', () => {
+    expect(pageDimsMm('custom', 'portrait', { width: 20, height: 5000 })).toEqual({ width: 100, height: 1000 });
+  });
+
   it('exposes physical page dimensions in millimetres', () => {
     expect(PAGE_DIMS_MM.a4).toEqual({ width: 210, height: 297 });
     expect(PAGE_DIMS_MM.letter).toEqual({ width: 215.9, height: 279.4 });
@@ -33,6 +43,14 @@ describe('print page layout', () => {
     expect(css).toContain('padding: 16mm;');
     expect(css).toContain('-webkit-box-decoration-break: clone;');
     expect(css).toContain('box-decoration-break: clone;');
+  });
+
+  it('prints exact custom dimensions and respects landscape orientation', () => {
+    const portrait = buildDocumentCss({ ...base, page: 'custom', widthMm: 180, heightMm: 250 });
+    expect(portrait).toContain('@page { size: 180mm 250mm; margin: 0; }');
+
+    const landscape = buildDocumentCss({ ...base, page: 'custom', widthMm: 180, heightMm: 250, orientation: 'landscape' });
+    expect(landscape).toContain('@page { size: 180mm 250mm landscape; margin: 0; }');
   });
 
   it('keeps the selected page size and orientation with zero browser margins', () => {
