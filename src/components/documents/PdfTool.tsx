@@ -126,6 +126,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [subtitle, setSubtitle] = useState('');
   const [footer, setFooter] = useState('');
   const [page, setPage] = useState<PdfPage>('a4');
+  const [customWidth, setCustomWidth] = useState(210);
+  const [customHeight, setCustomHeight] = useState(297);
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [margin, setMargin] = useState(16);
   const [font, setFont] = useState<PdfFont>('sans');
@@ -428,8 +430,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const effectiveTitle = title.trim() || deriveTitle(text, 'Document');
 
   const template: PdfTemplate = useMemo(
-    () => ({ page, margin, font, accent, orientation, title: effectiveTitle, subtitle, footer }),
-    [page, margin, font, accent, orientation, effectiveTitle, subtitle, footer],
+    () => ({ page, margin, font, accent, orientation, widthMm: customWidth, heightMm: customHeight, title: effectiveTitle, subtitle, footer }),
+    [page, margin, font, accent, orientation, customWidth, customHeight, effectiveTitle, subtitle, footer],
   );
 
   const lang = getLanguage();
@@ -452,7 +454,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
         // Page-boundary ticks (left edge only — never cross content) plus the
         // editable surface + editor styles. The print document (built by
         // printDocument) never receives any of these.
-        const withGuides = withPreviewPageGuides(html, page, margin, orientation);
+        const withGuides = withPreviewPageGuides(html, page, margin, orientation, { width: customWidth, height: customHeight });
         const editableHtml = withGuides
           .replace('<body>', `<body>${EDITOR_STYLES}`)
           .replace('<div class="doc"', '<div class="doc" data-pdf-doc');
@@ -461,7 +463,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
       .catch(() => { if (active) setPreview(''); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [text, template, lang, page, margin, orientation]);
+  }, [text, template, lang, page, margin, orientation, customWidth, customHeight]);
 
   // Wire the contenteditable preview: selection tracking, input serialization,
   // image resize/delete, and click-to-edit behavior. The iframe may finish
@@ -1011,6 +1013,22 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
                   {PDF_PAGES.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
                 </select>
               </label>
+              {page === 'custom' && (
+                <>
+                  <label className="inline-flex items-center gap-1.5 text-xs">
+                    <span className="text-fg-subtle">{tr('Width (mm)')}</span>
+                    <input aria-label={tr('Custom page width (mm)')} type="number" min={100} max={1000} step={1} value={customWidth}
+                      onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomWidth(value); }}
+                      className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs">
+                    <span className="text-fg-subtle">{tr('Height (mm)')}</span>
+                    <input aria-label={tr('Custom page height (mm)')} type="number" min={100} max={1000} step={1} value={customHeight}
+                      onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomHeight(value); }}
+                      className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
+                  </label>
+                </>
+              )}
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Orientation')}</span>
                 <select value={orientation} onChange={e => { setOrientation(e.target.value as 'portrait' | 'landscape'); setPreset('custom'); }}
@@ -1131,7 +1149,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
             <div
               className="mx-auto rounded-md bg-white shadow-lg origin-top"
               style={{
-                width: `${pageDimsMm(page, orientation).width}mm`,
+                width: `${pageDimsMm(page, orientation, { width: customWidth, height: customHeight }).width}mm`,
                 padding: `${margin}mm`,
                 transform: `scale(${zoom})`,
               }}
