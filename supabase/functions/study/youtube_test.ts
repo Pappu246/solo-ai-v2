@@ -192,6 +192,53 @@ Deno.test("fetchTranscript reports network errors on HTTP failures", async () =>
   assertEquals(error.code, "network");
 });
 
+Deno.test("fetchTranscript falls back to the embed page when the watch page is blocked", async () => {
+  const paths: string[] = [];
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    paths.push(url.pathname);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response(WATCH_HTML);
+    if (url.pathname === "/api/timedtext") return response(XML);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  const result = await fetchTranscript("dQw4w9WgXcQ", fetchImpl);
+  assertEquals(result.segments.length, 3);
+  assert(paths.includes("/embed/dQw4w9WgXcQ"), "embed fallback must be attempted");
+});
+
+Deno.test("fetchTranscript falls back to the mobile watch page when watch and embed fail", async () => {
+  const paths: string[] = [];
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    paths.push(`${url.hostname}${url.pathname}`);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response("blocked", 502);
+    if (url.hostname === "m.youtube.com" && url.pathname === "/watch") return response(WATCH_HTML);
+    if (url.pathname === "/api/timedtext") return response(XML);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  const result = await fetchTranscript("dQw4w9WgXcQ", fetchImpl);
+  assertEquals(result.segments.length, 3);
+  assert(paths.includes("m.youtube.com/watch"), "mobile page fallback must be attempted");
+});
+
+Deno.test("watch-page failures keep safe upstream diagnostics for server logs", async () => {
+  let error: unknown;
+  try {
+    await fetchTranscript("dQw4w9WgXcQ", async () => response("upstream unavailable", 503));
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error instanceof StudyFetchError, "should throw StudyFetchError");
+  assertEquals(error.code, "network");
+  assertEquals(error.stage, "mobile_watch_page");
+  assertEquals(error.upstreamStatus, 503);
+  assertEquals(error.failureKind, "http");
+});
+
 // ── URL shapes ─────────────────────────────────────────────────────────────
 
 Deno.test("parseVideoId handles live, nocookie embeds, timestamps and playlists", () => {
