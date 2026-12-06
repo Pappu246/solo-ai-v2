@@ -156,6 +156,27 @@ Deno.test("fetchTranscript returns EVERY segment of a long transcript (no trunca
   assertEquals(result.segments[4999].start, 14997, "last timestamp preserved");
   assert(!("truncated" in result), "no truncation flag — nothing is dropped");
 });
+Deno.test("fetchVideoInfo preserves an earlier transient error when a later route has no captions", async () => {
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response("<html>player page without caption metadata</html>");
+    if (url.hostname === "m.youtube.com" && url.pathname === "/watch") return response("not found", 404);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  let error: unknown;
+  try {
+    await fetchVideoInfo("dQw4w9WgXcQ", fetchImpl);
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error instanceof StudyFetchError, "a transient upstream failure must remain retryable");
+  assertEquals(error.code, "network");
+  assertEquals(error.stage, "watch_page");
+  assertEquals(error.upstreamStatus, 503);
+});
+
 Deno.test("fetchTranscript reports no_captions when the watch page has none", async () => {
   const fetchImpl: FetchLike = async () => response(`<html><script>ytInitialPlayerResponse={"playabilityStatus":{"status":"OK"}};</script></html>`);
   let error: unknown;
