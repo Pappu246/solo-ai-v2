@@ -82,6 +82,35 @@ describe('deriveTitle', () => {
     expect(deriveTitle('<strong>Bold</strong><em>Italic</em>\n\nBody.')).toBe('Bold Italic');
   });
 
+  it('ignores markdown headings inside fenced code when deriving the title', () => {
+    const source = [
+      '```markdown',
+      '# Example Heading',
+      '```',
+      '',
+      '# Actual Document Title',
+      '',
+      'Body text.',
+    ].join('\\n');
+    expect(deriveTitle(source)).toBe('Actual Document Title');
+  });
+
+  it('ignores indented code headings before the actual document heading', () => {
+    const source = [
+      '    # Code Sample Heading',
+      '',
+      '# Actual Document Title',
+      '',
+      'Body text.',
+    ].join('\\n');
+    expect(deriveTitle(source)).toBe('Actual Document Title');
+  });
+
+  it('ignores HTML headings inside preformatted code samples', () => {
+    const source = '<pre><code><h1>Example Heading</h1></code></pre>\\n<h2>Actual Document Title</h2>';
+    expect(deriveTitle(source)).toBe('Actual Document Title');
+  });
+
   it('truncates on a word boundary, never mid-word', () => {
     const long = 'Word '.repeat(40).trim();
     const title = deriveTitle(`# ${long}`);
