@@ -947,7 +947,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
         throw new Error(tr('The generated diagram contains unsupported or unsafe syntax.'));
       }
 
-      await renderMermaidToSvg(source);
+      // Keep AI output in the source editor for review. The Insert action
+      // performs the Mermaid render/validation immediately before insertion.
+      // Avoid rendering into the page while the review dialog is still open.
       if (controller.signal.aborted) return;
       const inferredKind: DiagramKind =
         /^\s*(?:sequenceDiagram)/i.test(source) ? 'sequence' :
