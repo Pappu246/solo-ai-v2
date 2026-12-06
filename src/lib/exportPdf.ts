@@ -538,7 +538,7 @@ export function normalizeStandaloneSourceCountArtifacts(markdown: string): strin
     }
 
     // Markdown indented code blocks (four spaces or a tab) are literal code too.
-    if (/^(?: {4,}|\\t)/.test(line)) return line;
+    if (/^(?: {4,}|\t)/.test(line)) return line;
 
     const match = line.match(/^(\s{0,3})([^\n]{2,120}?)\s*\+([1-9]\d?)\s*$/);
     if (!match) return line;
