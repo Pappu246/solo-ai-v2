@@ -212,6 +212,9 @@ export async function fetchVideoInfo(videoId: string, fetchImpl: FetchLike, time
   const startedAt = Date.now();
   let bestInfo: VideoInfo | null = null;
   let lastError: StudyFetchError | null = null;
+  // Keep transient failures sticky: a later 404/restriction cannot prove
+  // there are no captions if an earlier route could not be inspected.
+  let transientError: StudyFetchError | null = null;
 
   for (const attempt of attempts) {
     const remaining = timeoutMs - (Date.now() - startedAt);
@@ -233,6 +236,7 @@ export async function fetchVideoInfo(videoId: string, fetchImpl: FetchLike, time
           upstreamStatus: res.status,
           failureKind: 'http',
         });
+        if (lastError.code === 'network') transientError ??= lastError;
         continue;
       }
 
@@ -284,6 +288,7 @@ export async function fetchVideoInfo(videoId: string, fetchImpl: FetchLike, time
           failureKind: isTimeout(error) ? 'timeout' : error instanceof Error ? error.name : 'unknown',
         });
       }
+      if (lastError.code === 'network') transientError ??= lastError;
     } finally {
       t.done();
     }
@@ -291,8 +296,8 @@ export async function fetchVideoInfo(videoId: string, fetchImpl: FetchLike, time
 
   // A successful page with no tracks is evidence of "no captions" only when
   // no transient upstream failure prevented the other page variants being read.
+  if (transientError) throw transientError;
   if (bestInfo && !lastError) return bestInfo;
-  if (lastError?.code === 'network') throw lastError;
   if (bestInfo) return bestInfo;
   if (lastError) throw lastError;
   throw new StudyFetchError({
