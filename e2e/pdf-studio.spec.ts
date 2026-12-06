@@ -1723,6 +1723,7 @@ test.describe('PDF Studio', () => {
     await app.open();
     await openPdfStudio(page);
     await editor(page).fill('# Original Document\n\nOriginal wording.');
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body p')).toContainText('Original wording.');
 
     let release!: () => void;
     const responseGate = new Promise<void>(resolve => { release = resolve; });
@@ -1738,7 +1739,11 @@ test.describe('PDF Studio', () => {
 
     await page.getByRole('button', { name: 'Improve with AI' }).click();
     await expect(page.getByRole('button', { name: 'Improving…' })).toBeVisible({ timeout: 10_000 });
-    await editor(page).fill('# User Edit\n\nThese new edits must not be overwritten.');
+    // Edit in the WYSIWYG iframe, whose Markdown serialization is debounced.
+    await replaceElementContents(
+      page.frameLocator(PREVIEW_FRAME).locator('.doc .body p'),
+      'These new edits must not be overwritten.',
+    );
     release();
 
     await expect(page.getByRole('button', { name: 'Improving…' })).toBeHidden({ timeout: 15_000 });
