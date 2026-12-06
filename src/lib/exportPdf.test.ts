@@ -13,13 +13,13 @@ describe('normalizeStandaloneSourceCountArtifacts', () => {
       'Securities and Exchange Board of India+3',
       'files.sciencebasedtargets.org+1',
       'Google Cloud Documentation+2',
-    ].join('\\n');
+    ].join('\n');
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe([
       '**Source:** globalreporting.org',
       '**Source:** Securities and Exchange Board of India',
       '**Source:** files.sciencebasedtargets.org',
       '**Source:** Google Cloud Documentation',
-    ].join('\\n'));
+    ].join('\n'));
   });
 
   it('does not rewrite arithmetic, prose, list items, headings or citation counts embedded in sentences', () => {
@@ -30,12 +30,21 @@ describe('normalizeStandaloneSourceCountArtifacts', () => {
       '# Securities and Exchange Board of India+3',
       '> globalreporting.org+1',
       'The result was published by Google Cloud Documentation+2 in the report.',
-    ].join('\\n');
+    ].join('\n');
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
   });
 
   it('leaves source-like text inside fenced code blocks untouched', () => {
-    const input = 'Before\\n\\n\`\`\`text\\nglobalreporting.org+1\\nGoogle Cloud Documentation+2\\n\`\`\`\\n\\nAfter';
+    const input = [
+      'Before',
+      '',
+      '```text',
+      'globalreporting.org+1',
+      'Google Cloud Documentation+2',
+      '```',
+      '',
+      'After',
+    ].join('\\n');
     expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
   });
 });
