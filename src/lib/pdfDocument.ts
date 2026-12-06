@@ -2,7 +2,7 @@ import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFra
 import { parseFragment, serialize } from 'parse5';
 import type { DefaultTreeAdapterTypes as P5 } from 'parse5';
 
-export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
+export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal' | 'custom';
 export type PdfFont = 'sans' | 'serif' | 'mono';
 
 export interface PdfTemplate {
@@ -14,6 +14,9 @@ export interface PdfTemplate {
   accent: string;
   /** Page orientation. Defaults to portrait when omitted. */
   orientation?: 'portrait' | 'landscape';
+  /** Custom paper dimensions in millimetres (used only when page is custom). */
+  widthMm?: number;
+  heightMm?: number;
   title?: string;
   subtitle?: string;
   footer?: string;
@@ -30,6 +33,7 @@ export const PDF_PAGES: { id: PdfPage; label: string }[] = [
   { id: 'letter', label: 'Letter' },
   { id: 'a3', label: 'A3' },
   { id: 'legal', label: 'Legal' },
+  { id: 'custom', label: 'Custom' },
 ];
 
 const FONT_STACK: Record<PdfFont, string> = {
@@ -45,8 +49,10 @@ export function buildDocumentCss(t: PdfTemplate): string {
     a3: 'A3',
     legal: '8.5in 14in',
   };
-  const size = PAGE_SIZES[t.page];
   const orient = t.orientation === 'landscape' ? ' landscape' : '';
+  const size = t.page === 'custom'
+    ? `${clampPageDimension(t.widthMm, 210)}mm ${clampPageDimension(t.heightMm, 297)}mm`
+    : PAGE_SIZES[t.page];
   return `
 @page { size: ${size}${orient}; margin: 0; }
 /* Browser-generated print headers/footers (title, URL, date and page count)
@@ -152,8 +158,8 @@ export function documentFilename(title: string, ext = 'pdf'): string {
  * (pointer-events: none, aria-hidden) and does not alter document content;
  * the printed/PDF output never receives it.
  */
-export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number, orientation: 'portrait' | 'landscape' = 'portrait'): string {
-  const dims = pageDimsMm(page, orientation);
+export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number, orientation: 'portrait' | 'landscape' = 'portrait', custom?: { width: number; height: number }): string {
+  const dims = pageDimsMm(page, orientation, custom);
   const contentHeightMm = dims.height - 2 * marginMm;
   const intervalPx = Math.round(contentHeightMm * (96 / 25.4));
   const guide = `<style>
@@ -382,16 +388,28 @@ export async function replaceMermaidBlocks(markdown: string): Promise<string> {
 // ── Real PDF file generation ──────────────────────────────────────────────────
 
 /** Physical page dimensions in millimetres (portrait). */
-export const PAGE_DIMS_MM: Record<PdfPage, { width: number; height: number }> = {
+export const PAGE_DIMS_MM: Record<Exclude<PdfPage, 'custom'>, { width: number; height: number }> = {
   a4: { width: 210, height: 297 },
   letter: { width: 215.9, height: 279.4 },
   a3: { width: 297, height: 420 },
   legal: { width: 215.9, height: 355.6 },
 };
 
+/** Clamp a user-provided physical dimension to a printer-friendly range. */
+function clampPageDimension(value: number | undefined, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.round(Math.min(1000, Math.max(100, value as number)) * 10) / 10;
+}
+
 /** Effective page dimensions (mm) for a page size and orientation. */
-export function pageDimsMm(page: PdfPage, orientation: 'portrait' | 'landscape') {
-  const dims = PAGE_DIMS_MM[page];
+export function pageDimsMm(
+  page: PdfPage,
+  orientation: 'portrait' | 'landscape',
+  custom?: { width: number; height: number },
+) {
+  const dims = page === 'custom'
+    ? { width: clampPageDimension(custom?.width, 210), height: clampPageDimension(custom?.height, 297) }
+    : PAGE_DIMS_MM[page];
   return orientation === 'landscape'
     ? { width: dims.height, height: dims.width }
     : dims;
