@@ -134,10 +134,11 @@ const SANITIZE_SCHEMA = {
 };
 
 const PRINT_CSS = `
-@page { size: A4; margin: 16mm 14mm; }
+@page { size: A4; margin: 0; }
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body { margin: 0; color: #1a1a1a; background: #fff; font: 11pt/1.6 system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans Devanagari', 'Nirmala UI', Mangal, Arial, sans-serif; overflow-wrap: anywhere; }
+.print-document { padding: 16mm 14mm; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 h1 { font-size: 20pt; margin: 0 0 4pt; line-height: 1.25; }
 .meta { color: #666; font-size: 9pt; margin: 0 0 14pt; padding-bottom: 8pt; border-bottom: 1px solid #ddd; }
 .msg { margin: 0 0 12pt; }
@@ -591,7 +592,7 @@ export async function buildPrintableHtml(
   }
   const date = (opts.now ?? new Date()).toISOString().slice(0, 10);
   const css = opts.katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(opts.katexCssUrl)}">` : '';
-  return `<!doctype html><html lang="${escapeHtml(opts.lang ?? 'en')}"><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title>${css}<style>${PRINT_CSS}</style></head><body><h1>${escapeHtml(heading)}</h1><p class="meta">Solo AI · ${date}</p>${sections.join('')}</body></html>`;
+  return `<!doctype html><html lang="${escapeHtml(opts.lang ?? 'en')}"><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title>${css}<style>${PRINT_CSS}</style></head><body><main class="print-document"><h1>${escapeHtml(heading)}</h1><p class="meta">Solo AI · ${date}</p>${sections.join('')}</main></body></html>`;
 }
 
 /**
