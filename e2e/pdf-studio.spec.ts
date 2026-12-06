@@ -1679,6 +1679,36 @@ test.describe('PDF Studio', () => {
     await page.getByRole('combobox', { name: 'Page' }).selectOption('A4');
   });
 
+  test('custom page dimensions stay aligned between preview and print CSS', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Custom paper\n\nContent for custom dimensions.');
+    await page.getByRole('combobox', { name: 'Page' }).selectOption('custom');
+
+    await page.getByRole('spinbutton', { name: 'Custom page width (mm)' }).fill('180');
+    await page.getByRole('spinbutton', { name: 'Custom page height (mm)' }).fill('250');
+    await expect(async () => {
+      const width = await page.evaluate(() => {
+        const el = document.querySelector('.rounded-md.bg-white');
+        return el ? (el as HTMLElement).style.width : '';
+      });
+      expect(width).toBe('180mm');
+      const html = await previewHtml(page);
+      expect(html).toContain('@page { size: 180mm 250mm; margin: 0; }');
+    }).toPass({ timeout: 15_000 });
+
+    await page.getByRole('combobox', { name: 'Orientation' }).selectOption('landscape');
+    await expect(async () => {
+      const width = await page.evaluate(() => {
+        const el = document.querySelector('.rounded-md.bg-white');
+        return el ? (el as HTMLElement).style.width : '';
+      });
+      expect(width).toBe('250mm');
+      const html = await previewHtml(page);
+      expect(html).toContain('@page { size: 180mm 250mm landscape; margin: 0; }');
+    }).toPass({ timeout: 15_000 });
+  });
+
   // ── Phase B.1: WYSIWYG editor acceptance ───────────────────────────────
 
   test('B1: no Download PDF button — Print is the only PDF output action', async ({ page, app }) => {
