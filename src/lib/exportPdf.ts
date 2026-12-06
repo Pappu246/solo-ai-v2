@@ -569,7 +569,8 @@ export async function renderMarkdownToHtml(markdown: string): Promise<string> {
   // Ensure HTML blocks (from ChatGPT/web paste) don't swallow subsequent
   // markdown content (tables, images, lists) by inserting blank lines after
   // block-level closing tags.
-  const cleanSourceAttributions = normalizeStandaloneSourceCountArtifacts(markdown);\n  const withBreaks = ensureHtmlBlockBreaks(cleanSourceAttributions);
+  const cleanSourceAttributions = normalizeStandaloneSourceCountArtifacts(markdown);
+  const withBreaks = ensureHtmlBlockBreaks(cleanSourceAttributions);
   const preSanitized = preSanitizeHtml(withBreaks);
   // GFM task lists (`- [ ]`) are normalized to visible checkbox characters so
   // the checkbox survives rendering and the WYSIWYG DOM→markdown round-trip.
