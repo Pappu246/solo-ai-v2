@@ -294,7 +294,15 @@ function transcriptFailure(
 ): Response {
   const code = error instanceof StudyFetchError ? error.code : 'network';
   const message = error instanceof StudyFetchError ? error.message : 'Could not load the transcript right now.';
-  log('study_transcript_failed', { videoId, code });
+  log('study_transcript_failed', {
+    videoId,
+    code,
+    ...(error instanceof StudyFetchError ? {
+      stage: error.stage,
+      upstreamStatus: error.upstreamStatus,
+      failureKind: error.failureKind,
+    } : {}),
+  });
   return fail(code, message, FETCH_STATUS[code] ?? 502, {
     retryable: code === 'network' || code === 'transcript_unavailable',
     // Every caption failure has the same supported fallback.

@@ -32,10 +32,24 @@ export type StudyErrorCode =
 
 export class StudyFetchError extends Error {
   readonly code: StudyErrorCode;
-  constructor(error: { code: StudyErrorCode; message: string }) {
+  /** Safe, non-content diagnostics used only for server-side telemetry. */
+  readonly stage?: 'watch_page' | 'embed_page' | 'mobile_watch_page' | 'innertube' | 'captions';
+  readonly upstreamStatus?: number;
+  readonly failureKind?: string;
+
+  constructor(error: {
+    code: StudyErrorCode;
+    message: string;
+    stage?: StudyFetchError['stage'];
+    upstreamStatus?: number;
+    failureKind?: string;
+  }) {
     super(error.message);
     this.name = 'StudyFetchError';
     this.code = error.code;
+    this.stage = error.stage;
+    this.upstreamStatus = error.upstreamStatus;
+    this.failureKind = error.failureKind;
   }
 }
 
@@ -72,7 +86,8 @@ export function parseVideoId(input: string): string | null {
 
 const BROWSER_HEADERS: Record<string, string> = {
   'User-Agent':
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
   'Accept-Language': 'en-US,en;q=0.9',
   'Cookie': 'CONSENT=YES+cb.20210328-17-p0.en+FX+678; SOCS=CAISNQgQEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AwGgJlbiACGgYIgLC_pwY',
 };
@@ -175,46 +190,123 @@ function isTimeout(error: unknown): boolean {
   return error instanceof DOMException && (error.name === 'TimeoutError' || error.name === 'AbortError');
 }
 
-/** Fetch the watch page: video info plus the web caption track list. */
+/**
+ * Fetch video metadata and caption tracks from multiple public YouTube page
+ * routes. The canonical watch page can be intermittently blocked from hosted
+ * server egress, while the embed/mobile page may still return player metadata.
+ *
+ * Each attempt shares one overall timeout budget. We only return "no captions"
+ * after at least one page was fetched successfully and none exposed tracks or
+ * an InnerTube key; transient HTTP/network failures remain retryable.
+ */
 export async function fetchVideoInfo(videoId: string, fetchImpl: FetchLike, timeoutMs = 20_000): Promise<VideoInfo> {
-  const t = withTimeout(timeoutMs);
-  try {
-    const res = await fetchImpl(`https://www.youtube.com/watch?v=${videoId}&bpctr=9999999999&has_verified=1`, {
-      headers: BROWSER_HEADERS,
-      signal: t.signal,
-    });
-    if (!res.ok) {
-      throw new StudyFetchError({
-        code: res.status === 404 ? 'video_unavailable' : 'network',
-        message: res.status === 404
-          ? 'This video is not available.'
-          : `Could not reach YouTube (HTTP ${res.status}).`,
-      });
-    }
-    const html = await res.text();
-    const play = playability(html);
-    if (play?.status === 'ERROR') {
-      throw new StudyFetchError({ code: 'video_unavailable', message: 'This video is not available (it may be private or removed).' });
-    }
-    if (play?.status === 'LOGIN_REQUIRED' || play?.status === 'AGE_CHECK_REQUIRED' || play?.status === 'CONTENT_CHECK_REQUIRED') {
-      throw new StudyFetchError({
-        code: 'video_restricted',
-        message: 'This video is private, members-only or age-restricted, so its captions cannot be read.',
-      });
-    }
-    if (play?.status === 'UNPLAYABLE') {
-      throw new StudyFetchError({ code: 'video_unavailable', message: 'This video cannot be played in this region or embed context.' });
-    }
-    return parseWatchPage(html);
-  } catch (error) {
-    if (error instanceof StudyFetchError) throw error;
-    if (isTimeout(error)) throw new StudyFetchError({ code: 'network', message: 'Timed out while loading the video page.' });
-    throw new StudyFetchError({ code: 'network', message: 'Could not reach YouTube right now.' });
-  } finally {
-    t.done();
-  }
-}
+  const attempts: Array<{ url: string; stage: NonNullable<StudyFetchError['stage']> }> = [
+    {
+      url: `https://www.youtube.com/watch?v=${videoId}&bpctr=9999999999&has_verified=1`,
+      stage: 'watch_page',
+    },
+    { url: `https://www.youtube.com/embed/${videoId}`, stage: 'embed_page' },
+    { url: `https://m.youtube.com/watch?v=${videoId}`, stage: 'mobile_watch_page' },
+  ];
 
+  const startedAt = Date.now();
+  let bestInfo: VideoInfo | null = null;
+  let lastError: StudyFetchError | null = null;
+  // Keep transient failures sticky: a later 404/restriction cannot prove
+  // there are no captions if an earlier route could not be inspected.
+  let transientError: StudyFetchError | null = null;
+
+  for (const attempt of attempts) {
+    const remaining = timeoutMs - (Date.now() - startedAt);
+    if (remaining <= 0) break;
+    const t = withTimeout(Math.min(8_000, remaining));
+
+    try {
+      const res = await fetchImpl(attempt.url, {
+        headers: BROWSER_HEADERS,
+        signal: t.signal,
+      });
+      if (!res.ok) {
+        lastError = new StudyFetchError({
+          code: res.status === 404 ? 'video_unavailable' : 'network',
+          message: res.status === 404
+            ? 'This video is not available.'
+            : `Could not reach YouTube (HTTP ${res.status}).`,
+          stage: attempt.stage,
+          upstreamStatus: res.status,
+          failureKind: 'http',
+        });
+        if (lastError.code === 'network') transientError ??= lastError;
+        continue;
+      }
+
+      const html = await res.text();
+      const play = playability(html);
+      if (play?.status === 'ERROR') {
+        lastError = new StudyFetchError({
+          code: 'video_unavailable',
+          message: 'This video is not available (it may be private or removed).',
+          stage: attempt.stage,
+          failureKind: 'playability_error',
+        });
+        continue;
+      }
+      if (play?.status === 'LOGIN_REQUIRED' || play?.status === 'AGE_CHECK_REQUIRED' || play?.status === 'CONTENT_CHECK_REQUIRED') {
+        lastError = new StudyFetchError({
+          code: 'video_restricted',
+          message: 'This video is private, members-only or age-restricted, so its captions cannot be read.',
+          stage: attempt.stage,
+          failureKind: play.status.toLowerCase(),
+        });
+        continue;
+      }
+      if (play?.status === 'UNPLAYABLE') {
+        lastError = new StudyFetchError({
+          code: 'video_unavailable',
+          message: 'This video cannot be played in this region or embed context.',
+          stage: attempt.stage,
+          failureKind: 'unplayable',
+        });
+        continue;
+      }
+
+      const info = parseWatchPage(html);
+      if (!bestInfo || info.tracks.length > bestInfo.tracks.length || (!bestInfo.innertubeKey && info.innertubeKey)) {
+        bestInfo = info;
+      }
+      // A key is enough to continue through the InnerTube fallback; a track
+      // list is immediately usable and avoids unnecessary upstream requests.
+      if (info.tracks.length || info.innertubeKey) return info;
+    } catch (error) {
+      if (error instanceof StudyFetchError) {
+        lastError = error;
+      } else {
+        lastError = new StudyFetchError({
+          code: 'network',
+          message: isTimeout(error) ? 'Timed out while loading the video page.' : 'Could not reach YouTube right now.',
+          stage: attempt.stage,
+          failureKind: isTimeout(error) ? 'timeout' : error instanceof Error ? error.name : 'unknown',
+        });
+      }
+      if (lastError.code === 'network') transientError ??= lastError;
+    } finally {
+      t.done();
+    }
+  }
+
+  // A successful page with no tracks is evidence of "no captions" only when
+  // no transient upstream failure prevented the other page variants being read.
+  if (transientError) throw transientError;
+  if (bestInfo && !lastError) return bestInfo;
+  if (bestInfo) return bestInfo;
+  if (lastError) throw lastError;
+  throw new StudyFetchError({
+    code: 'network',
+    message: 'Could not reach YouTube right now.',
+    stage: 'watch_page',
+    failureKind: 'timeout',
+  });
+}
 /** Backwards-compatible helper: caption tracks only (throws no_captions when absent). */
 export async function fetchCaptionTracks(videoId: string, fetchImpl: FetchLike, timeoutMs = 20_000): Promise<CaptionTrack[]> {
   const info = await fetchVideoInfo(videoId, fetchImpl, timeoutMs);

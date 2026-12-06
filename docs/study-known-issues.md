@@ -1,68 +1,54 @@
-# Study mode: known issues
+# Study mode: production status and known issues
 
-## B1: the deployed v1 study function can mark a wrong quiz answer as correct
+Last checked: 2026-12-06
+
+## Quiz answer-index regression: fixed in deployed v2
 
 | | |
 |---|---|
-| Status | **Open in production.** Not fixed by PR #159, and not caused by it. |
-| Where | Supabase project `vqbzyutqgjbfdwxjkplq`, Edge Function `study`, version 1 (id `45e00f31-e07b-4b19-80d2-59fb9fd2ac7f`). It was deployed from the code at `8967de2` and has never been redeployed. |
-| Found | 2026-12-01, during QA of PR #159. It was reproduced locally against the unmodified v1 source, not against the deployed function. |
-| Severity | Medium. Students are told the wrong answer is right, and the right answer is marked wrong. |
+| Status | **Fixed in production Study Edge Function v2.** |
+| Project | Supabase project `vqbzyutqgjbfdwxjkplq` |
+| Function | `study`, version 2, ACTIVE, `verify_jwt = true` |
+| Deployment | 2026-12-01; deployment validation, Deno checks/tests, CORS preflight and JWT enforcement passed. |
 
-### Affected code path (v1, commit `8967de2`)
+The old v1 implementation silently replaced a missing or invalid quiz `answerIndex` with option A (`0`). That could mark an incorrect answer as correct and mislead students.
 
-1. `supabase/functions/study/index.ts` takes `POST {url, language}`, then calls `generateStudyPack()`.
-2. `supabase/functions/study/generate.ts` calls `parseStudyPack()` on the model's JSON. In the quiz mapping at lines 166-180:
+The deployed v2 implementation validates the answer index as an in-range integer, or resolves an exact answer string against the available options. Invalid/ambiguous questions are dropped instead of being fabricated. Unit and handler tests cover negative, out-of-range, fractional, missing and unresolvable answers.
 
-   ```ts
-   const answerIndex = Math.trunc(Number(item.answerIndex));
-   ...
-   answerIndex: Number.isFinite(answerIndex) && answerIndex >= 0 && answerIndex < options.length
-     ? answerIndex
-     : 0,
-   ```
+The previous v1-only description of this issue is obsolete; production no longer runs v1.
 
-   This means any missing, non-numeric, negative or out-of-range `answerIndex` silently becomes `0` (option A). `Math.trunc` also turns a fractional `1.5` into `1`.
-3. The function returns `{ pack, videoId }`. The browser receives `answerIndex: 0`. That is a *valid* index, so the client's own check can't detect the problem. The checks are `isValidQuestion` (`src/lib/study/merge.ts:97-104`) and `guideFromLegacyPack`, which do drop out-of-range indexes they actually see.
+## YouTube transcript fetch: intermittent upstream network failures observed
 
-v1's own test codifies this behaviour. `8967de2:supabase/functions/study/generate_test.ts:93-106`, "parseStudyPack repairs out-of-range answers…", asserts that `answerIndex: 9` becomes `0`.
+| | |
+|---|---|
+| Status | **Observed in production logs on 2026-12-06; resilience fix is in PR #169 and is not deployed yet.** |
+| Failure stage | Fetching YouTube video/player metadata, before transcript chunks or model generation. |
+| Current response | Retryable `502 network`, with a manual-transcript fallback. |
+| CORS | Study `OPTIONS` preflight returned 200 during the observed window. |
 
-**Local reproduction.** The QA spec ran against the v1 source with a model reply whose question 2 had `answerIndex: 9`; the correct option was "Entropy", at index 1. The UI marked "Order" (A) ✓ and "Entropy" ✗, and the score was 0 / 1. The screenshot is in the QA artifacts (`test-results/preview-qa/shots/05a-quiz-v1.png`, not committed).
+On 2026-12-06 the live v2 function recorded six transcript-fetch failures with the `network` code. The function gateway returned 502. These logs do not establish that every YouTube video fails; they show repeated upstream fetch failures for the affected request.
 
-### Why invalid indexes must be rejected, not coerced
+PR #169 adds fallback from the canonical watch page to the embed and mobile watch pages, uses one bounded timeout budget, and records only safe diagnostics (fetch stage, upstream HTTP status and failure type). It does not log captions, transcript content, cookies or credentials.
 
-- An invalid index means the model's answer key is unknown. Any index chosen for it is a fabricated fact. Option A is right only by chance, about 25 % of the time with four options.
-- The failure is silent and looks authoritative. The UI shows a green ✓ on the wrong option and a red ✗ on the right one, and changes the score. A student studying for an exam learns the wrong thing, with no hint that anything went wrong.
-- Dropping the question costs one quiz item. Keeping it actively misleads. A quiz with one fewer question is still correct.
-- `Math.trunc` hides a second class of bad output: fractional indexes such as `1.5`.
+Until that PR is reviewed, merged and deliberately deployed, YouTube link ingestion may still fail intermittently. The supported fallback is to paste or upload a transcript/subtitle file (SRT, VTT, SBV, timestamped text or plain text); the import is parsed and chunked without calling YouTube.
 
-### Regression coverage in the v2 implementation (PR #159)
+## YouTube link-to-notes feature: deployed components
 
-- **Server, `supabase/functions/study/generate.ts:180-217` (`parseQuizQuestion`).** It accepts only an in-range integer `answerIndex` (a numeric string like `"1"` is allowed), or an exact `answer` string that matches one option. Anything else returns `null`, and the question is dropped.
-  - `generate_test.ts:103`: "parseStudyPack drops questions with an invalid answer index (never defaults to option 0)". Covers 9, -1, 1.5, missing and `"first"`.
-  - `generate_test.ts:235` and `:240`: answer-string resolution, ambiguity, duplicate/blank options, unresolvable answers.
-  - `generate_test.ts:267-268`, in the chunk-notes test: drops `answerIndex: 7`.
-- **Client.** `isValidQuestion` / `guideFromLegacyPack` drop invalid questions that reach the browser.
-  - `src/lib/study/merge.test.ts:41`: "rejects out-of-range, non-integer and missing answer indexes".
-  - `src/lib/study/merge.test.ts:200`: "drops invalid quiz answers instead of defaulting to option A".
-  - `src/components/study/StudyView.test.tsx:348`, legacy test: an invalid index is dropped.
-  - `e2e/study.spec.ts:186`, legacy test: an invalid index is dropped.
-  - Limitation: the client only helps when the server passes the invalid index through. Deployed v1 rewrites it to `0` first.
+The deployed Study v2 function implements the protocol-2 flow:
 
-### What a production fix requires (separate from PR #159; not done)
+1. Accepts common YouTube URL shapes: watch, shorts, youtu.be, embed and live.
+2. Fetches the available transcript and preserves timestamps; long transcripts are split into overlapping chunks rather than silently truncated.
+3. Imports manual transcripts/subtitle files when YouTube captions cannot be downloaded.
+4. Uses the chunk action to generate study notes and the protocol supports quiz questions and flashcards.
+5. The Study UI can display transcript coverage and timestamp links.
 
-Merging PR #159 changes only the frontend in production. The `deploy-supabase-chat.yml` workflow does not deploy `study`. Production keeps running study v1, and B1 remains. A fix needs one of these two backend deployments, each with explicit approval:
+**Important verification gap:** the function is deployed and the code/tests exist, but the authenticated production smoke job was skipped in the latest Production Smoke Gates run. Therefore a fresh real-video, end-to-end generation of notes + quiz + flashcards has not been independently smoke-tested after the v2 deployment. That smoke can spend model calls, so it must be run deliberately rather than automatically on every pull request.
 
-1. **Deploy the v2 study function** (recommended, after staging QA).
-   - v2 already rejects invalid indexes.
-   - It still accepts v1-shaped requests: `POST {url, language}` without `action` returns `{pack, videoId, coverage}`.
-   - Stage first: a separate Supabase project with the repo migrations, staging-only secrets including `APP_ORIGIN`, then `supabase functions deploy study --project-ref <staging>`.
-   - Then deploy to production with `supabase functions deploy study --project-ref vqbzyutqgjbfdwxjkplq`.
-2. **v1 hotfix** (only if v2 must wait).
-   - Branch from `8967de2`.
-   - In `parseStudyPack`, replace the `: 0` fallback with dropping the question. Require `Number.isInteger(Number(item.answerIndex))` and an in-range value, then `.filter()` out invalid items.
-   - Update `generate_test.ts:93-106` to expect the question to be dropped.
-   - Deploy only `study`.
-   - This is still a production Edge Function deployment, so it needs the same approval.
+## Verification before another production deployment
 
-Until one of those is deployed, do not describe B1 as fixed in production.
+- Run the Study Deno tests and repository CI on the exact candidate commit.
+- Review the safe upstream diagnostics from PR #169 after a future authenticated transcript attempt.
+- Run one deliberate authenticated real-video smoke using a public video with captions, then verify full coverage, notes, quiz answer keys, flashcards and timestamps.
+- Do not deploy a candidate Study function to production until its PR is approved and the Study smoke is reviewed.
+
+No production migration or deployment is performed by the documentation or retry changes in PR #169.

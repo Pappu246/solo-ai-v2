@@ -9,6 +9,7 @@ import {
   cleanCaptionText,
   extractJsonArray,
   fetchTranscript,
+  fetchVideoInfo,
   parseTimedTextXml,
   parseVideoId,
   parseWatchPage,
@@ -156,6 +157,27 @@ Deno.test("fetchTranscript returns EVERY segment of a long transcript (no trunca
   assertEquals(result.segments[4999].start, 14997, "last timestamp preserved");
   assert(!("truncated" in result), "no truncation flag — nothing is dropped");
 });
+Deno.test("fetchVideoInfo preserves an earlier transient error when a later route has no captions", async () => {
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response("<html>player page without caption metadata</html>");
+    if (url.hostname === "m.youtube.com" && url.pathname === "/watch") return response("not found", 404);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  let error: unknown;
+  try {
+    await fetchVideoInfo("dQw4w9WgXcQ", fetchImpl);
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error instanceof StudyFetchError, "a transient upstream failure must remain retryable");
+  assertEquals(error.code, "network");
+  assertEquals(error.stage, "watch_page");
+  assertEquals(error.upstreamStatus, 503);
+});
+
 Deno.test("fetchTranscript reports no_captions when the watch page has none", async () => {
   const fetchImpl: FetchLike = async () => response(`<html><script>ytInitialPlayerResponse={"playabilityStatus":{"status":"OK"}};</script></html>`);
   let error: unknown;
@@ -190,6 +212,67 @@ Deno.test("fetchTranscript reports network errors on HTTP failures", async () =>
   }
   assert(error instanceof StudyFetchError, "should throw StudyFetchError");
   assertEquals(error.code, "network");
+});
+
+Deno.test("YouTube page requests send browser-compatible HTML headers", async () => {
+  let headers: Headers | null = null;
+  await fetchTranscript("dQw4w9WgXcQ", async (input, init) => {
+    if (new URL(input).pathname === "/watch") {
+      headers = new Headers(init?.headers);
+      return response(WATCH_HTML);
+    }
+    return response(XML);
+  });
+  assert(headers !== null);
+  assert((headers as Headers).get("Accept")?.includes("text/html"), "the page request must advertise HTML support");
+  assert((headers as Headers).get("User-Agent")?.includes("Chrome/158"), "the spoofed browser version must not be years behind the current stable channel");
+});
+
+Deno.test("fetchTranscript falls back to the embed page when the watch page is blocked", async () => {
+  const paths: string[] = [];
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    paths.push(url.pathname);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response(WATCH_HTML);
+    if (url.pathname === "/api/timedtext") return response(XML);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  const result = await fetchTranscript("dQw4w9WgXcQ", fetchImpl);
+  assertEquals(result.segments.length, 3);
+  assert(paths.includes("/embed/dQw4w9WgXcQ"), "embed fallback must be attempted");
+});
+
+Deno.test("fetchTranscript falls back to the mobile watch page when watch and embed fail", async () => {
+  const paths: string[] = [];
+  const fetchImpl: FetchLike = async (input) => {
+    const url = new URL(input);
+    paths.push(`${url.hostname}${url.pathname}`);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/watch") return response("temporarily unavailable", 503);
+    if (url.hostname === "www.youtube.com" && url.pathname === "/embed/dQw4w9WgXcQ") return response("blocked", 502);
+    if (url.hostname === "m.youtube.com" && url.pathname === "/watch") return response(WATCH_HTML);
+    if (url.pathname === "/api/timedtext") return response(XML);
+    throw new Error(`unexpected url ${input}`);
+  };
+
+  const result = await fetchTranscript("dQw4w9WgXcQ", fetchImpl);
+  assertEquals(result.segments.length, 3);
+  assert(paths.includes("m.youtube.com/watch"), "mobile page fallback must be attempted");
+});
+
+Deno.test("watch-page failures keep safe upstream diagnostics for server logs", async () => {
+  let error: unknown;
+  try {
+    await fetchTranscript("dQw4w9WgXcQ", async () => response("upstream unavailable", 503));
+  } catch (caught) {
+    error = caught;
+  }
+  assert(error instanceof StudyFetchError, "should throw StudyFetchError");
+  assertEquals(error.code, "network");
+  assertEquals(error.stage, "watch_page");
+  assertEquals(error.upstreamStatus, 503);
+  assertEquals(error.failureKind, "http");
 });
 
 // ── URL shapes ─────────────────────────────────────────────────────────────
