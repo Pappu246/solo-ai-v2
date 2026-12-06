@@ -124,6 +124,17 @@ describe('deriveTitle', () => {
     expect(deriveTitle(source)).toBe('Actual Document Title');
   });
 
+  it('ignores fake headings inside HTML comments, scripts, styles and inline code', () => {
+    const source = [
+      '<!-- <h1>Commented Heading</h1> -->',
+      '<script>const sample = "<h1>Script Heading</h1>";</script>',
+      '<style>/* <h1>Style Heading</h1> */</style>',
+      '<code><h1>Inline Code Heading</h1></code>',
+      '<h2>Actual Document Title</h2>',
+    ].join('\n');
+    expect(deriveTitle(source)).toBe('Actual Document Title');
+  });
+
   it('ignores HTML headings inside preformatted code samples', () => {
     const source = '<pre><code><h1>Example Heading</h1></code></pre>\n<h2>Actual Document Title</h2>';
     expect(deriveTitle(source)).toBe('Actual Document Title');
