@@ -231,20 +231,23 @@ function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
     return (node.childNodes ?? []).map(textContent).join('');
   };
 
+  const hasVisibleContent = (node: HtmlNode): boolean => {
+    if (node.nodeName === '#text') return Boolean((node.value ?? '').trim());
+    if (node.nodeName === '#comment') return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    if (['img', 'svg', 'canvas', 'video', 'audio', 'iframe', 'object', 'embed', 'hr'].includes(tag)) return true;
+    if (tag === 'br' || tag === 'wbr') return false;
+    return (node.childNodes ?? []).some(hasVisibleContent);
+  };
+
   const firstMeaningfulNode = (
     parent: HtmlNode,
   ): { parent: HtmlNode; index: number; node: HtmlNode } | null => {
     const children = parent.childNodes ?? [];
     for (let index = 0; index < children.length; index++) {
       const node = children[index];
-      if (node.nodeName === '#comment') continue;
-      if (node.nodeName === '#text') {
-        if ((node.value ?? '').trim()) return { parent, index, node };
-        continue;
-      }
-
+      if (node.nodeName === '#comment' || !hasVisibleContent(node)) continue;
       const tag = (node.tagName ?? '').toLowerCase();
-      if (!tag) continue;
       if (structuralWrappers.has(tag)) {
         const nested = firstMeaningfulNode(node);
         if (nested) return nested;
