@@ -16,7 +16,10 @@ describe('buildPrintableHtml', () => {
     expect(html).toContain('<li>one</li>');
     expect(html).toContain('<pre><code class="language-ts">const a = 1 &lt; 2;');
     expect(html).toContain('Solo AI · GPT OSS 120B');
-    expect(html).toContain('@page');
+    expect(html).toContain('@page { size: A4; margin: 0; }');
+    expect(html).toContain('<main class="print-document">');
+    expect(html).toContain('padding: 16mm 14mm;');
+    expect(html).toContain('box-decoration-break: clone;');
   });
 
   it('keeps Hindi text intact and escapes the user message', async () => {
