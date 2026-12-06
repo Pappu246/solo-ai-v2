@@ -629,17 +629,20 @@ test.describe('PDF Studio', () => {
     await expect(template).toHaveValue('professional');
     await template.selectOption('academic');
     await expect(template).toHaveValue('academic');
-    let html = await previewHtml(page);
-    expect(html).toContain("Georgia, 'Times New Roman'");
-    expect(html).toContain('#1e3a8a');
+    const preview = page.frameLocator(PREVIEW_FRAME);
+    await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
+      .toContain('Georgia');
+    await expect.poll(async () => preview.locator('.doc-title').evaluate(el => getComputedStyle(el).color))
+      .toBe('rgb(30, 58, 138)');
     await expect(page.getByRole('combobox', { name: 'Orientation' })).toHaveValue('portrait');
     await expect(page.getByRole('combobox', { name: 'Margin' })).toHaveValue('24');
 
     await template.selectOption('technical');
     await expect(template).toHaveValue('technical');
-    html = await previewHtml(page);
-    expect(html).toContain('Consolas');
-    expect(html).toContain('#0f766e');
+    await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
+      .toContain('Consolas');
+    await expect.poll(async () => preview.locator('.doc-title').evaluate(el => getComputedStyle(el).color))
+      .toBe('rgb(15, 118, 110)');
   });
 
   test('diagram builder validates Mermaid source before inserting a diagram', async ({ page, app }) => {
@@ -836,6 +839,9 @@ test.describe('PDF Studio', () => {
     await openPdfStudio(page);
 
     await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
 
     await expect(async () => {
       const html = await previewHtml(page);
@@ -1698,8 +1704,8 @@ test.describe('PDF Studio', () => {
         return el ? (el as HTMLElement).style.width : '';
       });
       expect(width).toBe('180mm');
-      const html = await previewHtml(page);
-      expect(html).toContain('@page { size: 180mm 250mm; margin: 0; }');
+      const css = (await page.frameLocator(PREVIEW_FRAME).locator('head style').allTextContents()).join('\n');
+      expect(css).toContain('@page { size: 180mm 250mm; margin: 0; }');
     }).toPass({ timeout: 15_000 });
 
     await page.getByRole('combobox', { name: 'Orientation' }).selectOption('landscape');
@@ -1709,8 +1715,8 @@ test.describe('PDF Studio', () => {
         return el ? (el as HTMLElement).style.width : '';
       });
       expect(width).toBe('250mm');
-      const html = await previewHtml(page);
-      expect(html).toContain('@page { size: 250mm 180mm; margin: 0; }');
+      const css = (await page.frameLocator(PREVIEW_FRAME).locator('head style').allTextContents()).join('\n');
+      expect(css).toContain('@page { size: 250mm 180mm; margin: 0; }');
     }).toPass({ timeout: 15_000 });
 
     const pdf = await printPdf(page);
@@ -2234,7 +2240,8 @@ test.describe('PDF Studio', () => {
       expectPageSizePt(p.sizePt.height, A4_PT.height);
     }
 
-    const letter = await printPdf(page, { format: 'Letter' });
+    await page.getByRole('combobox', { name: 'Page' }).selectOption('letter');
+    const letter = await printPdf(page);
     const letterAnalysis = await analyzePdf(letter);
     const letterW = 8.5 * 72;
     const letterH = 11 * 72;
