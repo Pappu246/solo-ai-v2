@@ -1,5 +1,6 @@
 import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFragmentMarkers } from './exportPdf';
 import { parseFragment, serialize } from 'parse5';
+import type { DefaultTreeAdapterTypes as P5 } from 'parse5';
 
 export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
 export type PdfFont = 'sans' | 'serif' | 'mono';
@@ -254,7 +255,7 @@ function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
   first.parent.childNodes?.splice(first.index, 1);
   // The fragment is still a parse5 DocumentFragment; the narrower local node
   // shape above is used only for safe traversal and mutation.
-  return serialize(fragment as unknown as Parameters<typeof serialize>[0]);
+  return serialize(fragment as unknown as P5.DocumentFragment);
 }
 
 /**
