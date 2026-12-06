@@ -1954,7 +1954,7 @@ test.describe('PDF Studio', () => {
       'The arithmetic stays 1+1 and ordinary prose is unchanged.',
       '',
       '```text',
-      'globalreporting.org+1',
+      'example.org+2',
       '```',
     ].join('\n'));
 
@@ -1963,6 +1963,7 @@ test.describe('PDF Studio', () => {
       expect(html).toContain('<strong>Source:</strong> globalreporting.org');
       expect(html).toContain('<strong>Source:</strong> Securities and Exchange Board of India');
       expect(html).not.toContain('globalreporting.org+1');
+      expect(html).toContain('example.org+2');
       expect(html).not.toContain('Securities and Exchange Board of India+3');
       expect(html).toContain('The arithmetic stays 1+1');
       expect(html).toContain('Google Cloud Documentation+2');
@@ -1975,7 +1976,7 @@ test.describe('PDF Studio', () => {
     expect(text).toContain('Source: files.sciencebasedtargets.org');
     expect(text).toContain('Source: Google Cloud Documentation');
     expect(text).toContain('The arithmetic stays 1+1');
-    expect(text).toContain('globalreporting.org+1'); // source-like strings in code remain literal
+    expect(text).toContain('example.org+2'); // source-like strings in code remain literal
   });
 
   test('browser title, URL, date and page counters are suppressed from printed PDFs', async ({ page, app }) => {
