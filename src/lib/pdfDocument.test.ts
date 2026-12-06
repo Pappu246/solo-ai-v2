@@ -91,7 +91,7 @@ describe('deriveTitle', () => {
       '# Actual Document Title',
       '',
       'Body text.',
-    ].join('\\n');
+    ].join('\n');
     expect(deriveTitle(source)).toBe('Actual Document Title');
   });
 
@@ -102,12 +102,12 @@ describe('deriveTitle', () => {
       '# Actual Document Title',
       '',
       'Body text.',
-    ].join('\\n');
+    ].join('\n');
     expect(deriveTitle(source)).toBe('Actual Document Title');
   });
 
   it('ignores HTML headings inside preformatted code samples', () => {
-    const source = '<pre><code><h1>Example Heading</h1></code></pre>\\n<h2>Actual Document Title</h2>';
+    const source = '<pre><code><h1>Example Heading</h1></code></pre>\n<h2>Actual Document Title</h2>';
     expect(deriveTitle(source)).toBe('Actual Document Title');
   });
 
