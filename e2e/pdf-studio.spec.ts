@@ -1934,6 +1934,50 @@ test.describe('PDF Studio', () => {
     expect(text).not.toContain('Download PDF');
   });
 
+  test('standalone copied citation counters render as clean source attributions', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill([
+      '# Climate sources',
+      '',
+      'Important reporting update.',
+      '',
+      'globalreporting.org+1',
+      '',
+      'Securities and Exchange Board of India+3',
+      '',
+      'files.sciencebasedtargets.org+1',
+      '',
+      'Google Cloud Documentation+2',
+      '',
+      'The arithmetic stays 1+1 and ordinary prose is unchanged.',
+      '',
+      '```text',
+      'globalreporting.org+1',
+      '```',
+    ].join('\\n'));
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('<strong>Source:</strong> globalreporting.org');
+      expect(html).toContain('<strong>Source:</strong> Securities and Exchange Board of India');
+      expect(html).not.toContain('globalreporting.org+1');
+      expect(html).not.toContain('Securities and Exchange Board of India+3');
+      expect(html).toContain('The arithmetic stays 1+1');
+      expect(html).toContain('Google Cloud Documentation+2');
+    }).toPass({ timeout: 15_000 });
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ');
+    expect(text).toContain('Source: globalreporting.org');
+    expect(text).toContain('Source: Securities and Exchange Board of India');
+    expect(text).toContain('Source: files.sciencebasedtargets.org');
+    expect(text).toContain('Source: Google Cloud Documentation');
+    expect(text).toContain('The arithmetic stays 1+1');
+    expect(text).toContain('globalreporting.org+1'); // source-like strings in code remain literal
+  });
+
   test('browser title, URL, date and page counters are suppressed from printed PDFs', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
