@@ -192,6 +192,20 @@ Deno.test("fetchTranscript reports network errors on HTTP failures", async () =>
   assertEquals(error.code, "network");
 });
 
+Deno.test("YouTube page requests send browser-compatible HTML headers", async () => {
+  let headers: Headers | null = null;
+  await fetchTranscript("dQw4w9WgXcQ", async (input, init) => {
+    if (new URL(input).pathname === "/watch") {
+      headers = new Headers(init?.headers);
+      return response(WATCH_HTML);
+    }
+    return response(XML);
+  });
+  assert(headers !== null);
+  assert((headers as Headers).get("Accept")?.includes("text/html"), "the page request must advertise HTML support");
+  assert((headers as Headers).get("User-Agent")?.includes("Chrome/158"), "the spoofed browser version must not be years behind the current stable channel");
+});
+
 Deno.test("fetchTranscript falls back to the embed page when the watch page is blocked", async () => {
   const paths: string[] = [];
   const fetchImpl: FetchLike = async (input) => {
