@@ -1971,10 +1971,12 @@ test.describe('PDF Studio', () => {
 
     const buffer = await printPdf(page);
     const text = (await extractPdfText(buffer)).join(' ');
-    expect(text).toContain('Source: globalreporting.org');
-    expect(text).toContain('Source: Securities and Exchange Board of India');
-    expect(text).toContain('Source: files.sciencebasedtargets.org');
-    expect(text).toContain('Source: Google Cloud Documentation');
+    // Chromium's PDF text extractor can add positional spaces between separate
+    // bold/regular runs and split long domain labels at a line wrap.
+    expect(text).toMatch(/Source:\\s+globalreporting\\.org/);
+    expect(text).toMatch(/Source:\\s+Securities and Exchange Board of India/);
+    expect(text).toMatch(/Source:\\s+fi\\s*les\\.sciencebasedtargets\\.org/);
+    expect(text).toMatch(/Source:\\s+Google Cloud Documentation/);
     expect(text).toContain('The arithmetic stays 1+1');
     expect(text).toContain('example.org+2'); // source-like strings in code remain literal
   });
