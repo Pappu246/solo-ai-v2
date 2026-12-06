@@ -822,6 +822,11 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
       if (!generated.trim()) throw new Error(tr('The AI returned an empty document.'));
       const restored = restorePdfEmbeddedImages(generated.trim(), protectedDoc.images);
       if (controller.signal.aborted) return;
+      // Never offer a stale draft that could overwrite edits made while the
+      // model was responding. The user can simply run the enhancement again.
+      if (textRef.current !== original) {
+        throw new Error(tr('The document changed while AI was working. Your edits were kept; run AI again.'));
+      }
       setAiDraft({ mode: enhancementMode, original, content: restored });
       toast({ title: tr('AI draft ready'), description: tr('Review the changes before applying them.'), tone: 'success' });
     } catch (error) {
