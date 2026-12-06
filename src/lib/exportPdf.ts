@@ -501,46 +501,48 @@ function preSanitizeHtml(html: string): string {
 }
 
 /**
- * Clean the trailing \`+N\` counters that some copied AI/web citations append
- * to a standalone source label (for example \`globalreporting.org+1\` or
- * \`Securities and Exchange Board of India+3\`). These counters describe a
- * collapsed source group in the originating chat UI; they are not part of the
- * source's name. Keep the human-readable label and render it as an attribution.
+ * Normalize standalone source-count suffixes copied from AI/web chat citations.
+ * A suffix such as +1 or +3 is a collapsed source-group counter, not part of
+ * the source label. Preserve the readable label as an explicit attribution.
  *
- * Intentionally conservative:
- * - only standalone lines are considered;
- * - fenced code blocks, blockquotes, lists, headings and table rows are left
- *   untouched;
- * - a domain or a 3+ word title-cased source name is required;
- * - ordinary prose/math such as \`increase by 1+1\` is never rewritten.
- *
- * The input text is not mutated; this normalization only affects rendered
- * export HTML, so the editor retains the original pasted source.
+ * This is deliberately conservative: code fences, blockquotes, lists, headings,
+ * tables, inline code and ordinary sentences are not rewritten. It only changes
+ * the rendered export; the editor's pasted source remains untouched.
  */
 export function normalizeStandaloneSourceCountArtifacts(markdown: string): string {
   const lines = String(markdown ?? '').split('\n');
+  const backtick = String.fromCharCode(96);
   let fence: { char: string; length: number } | null = null;
 
   return lines.map((line) => {
-    const fenceMarker = line.match(/^\s{0,3}(\`{3,}|~{3,})/);
+    const leading = line.match(/^\s{0,3}/)?.[0] ?? '';
+    const rest = line.slice(leading.length);
+    let fenceMarker: string | null = null;
+    if (rest.startsWith(backtick)) {
+      let count = 0;
+      while (rest[count] === backtick) count++;
+      if (count >= 3) fenceMarker = backtick.repeat(count);
+    } else {
+      fenceMarker = rest.match(/^~{3,}/)?.[0] ?? null;
+    }
+
     if (fence) {
-      if (fenceMarker && fenceMarker[1][0] === fence.char && fenceMarker[1].length >= fence.length) {
+      if (fenceMarker && fenceMarker[0] === fence.char && fenceMarker.length >= fence.length) {
         fence = null;
       }
       return line;
     }
     if (fenceMarker) {
-      fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+      fence = { char: fenceMarker[0], length: fenceMarker.length };
       return line;
     }
 
-    // A source attribution is a plain standalone line, never a Markdown
-    // structural line, quoted passage or inline code sample.
     const match = line.match(/^(\s{0,3})([^\n]{2,120}?)\s*\+([1-9]\d?)\s*$/);
     if (!match) return line;
     const indent = match[1];
     const label = match[2].trim();
-    if (!label || /^(?:[#>*+|\-]|\d+[.)])/.test(label) || /[\`<>]/.test(label)) return line;
+    if (!label || /^[#>*+|-]/.test(label) || /^\d+[.)]/.test(label) ||
+        label.includes(backtick) || label.includes('<') || label.includes('>')) return line;
 
     const isDomain = /^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?$/i.test(label);
     const words = label.split(/\s+/);
