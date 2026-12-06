@@ -28,6 +28,7 @@ import {
   loadKatexCssUrl,
   withPreviewPageGuides,
   pageDimsMm,
+  renderMermaidToSvg,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
@@ -90,7 +91,19 @@ const total = items.reduce((sum, i) => sum + i.cost, 0);
 
 The total is ${'$'}{total}. See [the docs](https://example.com) for details.`;
 
-const MERMAID_SAMPLE = '```mermaid\ngraph LR\n  A[Idea] --> B[Write]\n  B --> C{Review?}\n  C -->|Yes| D[Publish]\n  C -->|No| B\n```';
+const DIAGRAM_STARTERS = {
+  flowchart: 'flowchart TD\n  A[Start] --> B[Process]\n  B --> C{Review?}\n  C -->|Approved| D[Done]\n  C -->|Revise| B',
+  sequence: 'sequenceDiagram\n  participant U as User\n  participant A as App\n  U->>A: Submit request\n  A-->>U: Show result',
+  er: 'erDiagram\n  USER ||--o{ DOCUMENT : creates\n  DOCUMENT ||--|{ PAGE : contains',
+} as const;
+type DiagramKind = keyof typeof DIAGRAM_STARTERS;
+
+const PDF_PRESETS: { id: string; label: string; font: PdfFont; accent: string; margin: number }[] = [
+  { id: 'professional', label: 'Professional', font: 'sans', accent: '#4f46e5', margin: 16 },
+  { id: 'academic', label: 'Academic', font: 'serif', accent: '#1e3a8a', margin: 24 },
+  { id: 'minimal', label: 'Minimal', font: 'sans', accent: '#374151', margin: 12 },
+  { id: 'technical', label: 'Technical', font: 'mono', accent: '#0f766e', margin: 16 },
+];
 
 /**
  * A single in-flight image reservation, owned by exactly one async image
@@ -117,6 +130,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [margin, setMargin] = useState(16);
   const [font, setFont] = useState<PdfFont>('sans');
   const [accent, setAccent] = useState<string>(ACCENT_PRESETS[0].value);
+  const [preset, setPreset] = useState('professional');
   const [customAccent, setCustomAccent] = useState('');
   const [zoom, setZoom] = useState(1);
   const [preview, setPreview] = useState('');
@@ -131,6 +145,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   // Equation editor modal state: the LaTeX source being edited and the math
   // element it belongs to.
   const [mathEditor, setMathEditor] = useState<{ tex: string } | null>(null);
+  const [diagramEditor, setDiagramEditor] = useState<{ kind: DiagramKind; source: string } | null>(null);
+  const [diagramError, setDiagramError] = useState('');
+  const [diagramBusy, setDiagramBusy] = useState(false);
   const mathTargetRef = useRef<HTMLElement | null>(null);
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -766,6 +783,51 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const applyAccent = (value: string) => {
     setAccent(value);
     setCustomAccent('');
+    setPreset('custom');
+  };
+
+  const applyPreset = (id: string) => {
+    const selected = PDF_PRESETS.find(item => item.id === id);
+    if (!selected) return;
+    setPreset(id);
+    setPage('a4');
+    setOrientation('portrait');
+    setMargin(selected.margin);
+    setFont(selected.font);
+    setAccent(selected.accent);
+    setCustomAccent('');
+  };
+
+  const openDiagramEditor = () => {
+    setDiagramError('');
+    setDiagramEditor({ kind: 'flowchart', source: DIAGRAM_STARTERS.flowchart });
+  };
+
+  const changeDiagramKind = (kind: DiagramKind) => {
+    setDiagramError('');
+    setDiagramEditor({ kind, source: DIAGRAM_STARTERS[kind] });
+  };
+
+  const insertDiagram = async () => {
+    if (!diagramEditor?.source.trim()) {
+      setDiagramError(tr('Enter diagram source before inserting.'));
+      return;
+    }
+    setDiagramBusy(true);
+    setDiagramError('');
+    try {
+      await renderMermaidToSvg(diagramEditor.source);
+      const fence = String.fromCharCode(96).repeat(3);
+      const snippet = '\n' + fence + 'mermaid\n' + diagramEditor.source.trim() + '\n' + fence + '\n';
+      if (insertAtCursor(snippet)) {
+        setDiagramEditor(null);
+        toast({ title: tr('Diagram inserted'), tone: 'success' });
+      }
+    } catch {
+      setDiagramError(tr('The diagram syntax is invalid. Check the source and try again.'));
+    } finally {
+      setDiagramBusy(false);
+    }
   };
 
   return (
@@ -935,15 +997,23 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5 text-xs">
+                <span className="text-fg-subtle">{tr('Template')}</span>
+                <select aria-label={tr('Document template')} value={preset} onChange={e => applyPreset(e.target.value)}
+                  className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
+                  <option value="custom">{tr('Custom')}</option>
+                  {PDF_PRESETS.map(item => <option key={item.id} value={item.id}>{tr(item.label)}</option>)}
+                </select>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Page')}</span>
-                <select value={page} onChange={e => setPage(e.target.value as PdfPage)}
+                <select value={page} onChange={e => { setPage(e.target.value as PdfPage); setPreset('custom'); }}
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {PDF_PAGES.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
                 </select>
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Orientation')}</span>
-                <select value={orientation} onChange={e => setOrientation(e.target.value as 'portrait' | 'landscape')}
+                <select value={orientation} onChange={e => { setOrientation(e.target.value as 'portrait' | 'landscape'); setPreset('custom'); }}
                   aria-label="Orientation"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   <option value="portrait">{tr('Portrait')}</option>
@@ -952,7 +1022,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Margin')}</span>
-                <select value={margin} onChange={e => setMargin(Number(e.target.value))}
+                <select value={margin} onChange={e => { setMargin(Number(e.target.value)); setPreset('custom'); }}
                   aria-label="Margin"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {[8, 12, 16, 20, 24].map(m => <option key={m} value={m}>{m} mm</option>)}
@@ -960,7 +1030,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Font')}</span>
-                <select value={font} onChange={e => setFont(e.target.value as PdfFont)}
+                <select value={font} onChange={e => { setFont(e.target.value as PdfFont); setPreset('custom'); }}
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {PDF_FONTS.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
                 </select>
@@ -982,7 +1052,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
                   <input
                     type="color"
                     value={customAccent || accent}
-                    onChange={e => { setCustomAccent(e.target.value); setAccent(e.target.value); }}
+                    onChange={e => { setCustomAccent(e.target.value); setAccent(e.target.value); setPreset('custom'); }}
                     className="absolute inset-0 cursor-pointer opacity-0"
                     aria-label={tr('Custom accent color')}
                   />
@@ -1018,8 +1088,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
             <Button variant="ghost" size="sm" onClick={() => imageInputRef.current?.click()} leftIcon={<ImagePlus className="w-3.5 h-3.5" />}>
               {tr('Add image')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => insertAtCursor(`\n${MERMAID_SAMPLE}\n`)} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
-              {tr('Add diagram')}
+            <Button variant="ghost" size="sm" onClick={openDiagramEditor} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
+
             </Button>
             <Button variant="ghost" size="sm" onClick={() => runInsert((doc, win) => insertTableAfter(doc, win))} leftIcon={<Plus className="w-3.5 h-3.5" />}>
               {tr('Insert table')}
@@ -1110,6 +1180,38 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
           )}
         </div>
       </div>
+
+      {/* Diagram builder — validate Mermaid before inserting it into the document. */}
+      {diagramEditor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Add diagram')}>
+          <div className="w-full max-w-2xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <h3 className="text-sm font-semibold mb-1">{tr('Create diagram')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Choose a starting structure, edit the Mermaid source, then validate and insert it into the document.')}</p>
+            <label className="block mb-3">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Diagram type')}</span>
+              <select aria-label={tr('Diagram type')} value={diagramEditor.kind} onChange={e => changeDiagramKind(e.target.value as DiagramKind)} className="mt-1 w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm">
+                <option value="flowchart">{tr('Flowchart')}</option>
+                <option value="sequence">{tr('Sequence diagram')}</option>
+                <option value="er">{tr('Entity relationship')}</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Mermaid source')}</span>
+              <textarea autoFocus spellCheck={false} rows={10} value={diagramEditor.source}
+                onChange={e => { setDiagramError(''); setDiagramEditor(current => current ? { ...current, source: e.target.value } : current); }}
+                aria-label={tr('Diagram source')}
+                className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 font-mono text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
+            </label>
+            {diagramError && <p role="alert" className="mt-2 text-xs text-danger">{diagramError}</p>}
+            <div className="mt-3 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setDiagramEditor(null)} disabled={diagramBusy}>{tr('Cancel')}</Button>
+              <Button variant="primary" size="sm" onClick={insertDiagram} disabled={diagramBusy || !diagramEditor.source.trim()}>
+                {diagramBusy ? tr('Validating…') : tr('Insert diagram')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Equation editor modal — edit the LaTeX source of a rendered equation */}
       {mathEditor && (
