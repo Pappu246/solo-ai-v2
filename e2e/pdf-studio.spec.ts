@@ -1773,7 +1773,7 @@ test.describe('PDF Studio', () => {
 
     const dialog = page.getByRole('dialog', { name: 'Review AI changes' });
     await expect(dialog).toBeVisible({ timeout: 15_000 });
-    await expect(dialog.getByRole('textbox', { name: 'AI revised document' })).toContainText('This is a polished draft.');
+    await expect(dialog.getByRole('textbox', { name: 'AI revised document' })).toHaveValue(/This is a polished draft/);
     expect(await editor(page).inputValue()).toContain('This are a rough draft.');
 
     await dialog.getByRole('button', { name: 'Apply improvements' }).click();
