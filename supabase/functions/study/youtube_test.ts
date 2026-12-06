@@ -270,7 +270,7 @@ Deno.test("watch-page failures keep safe upstream diagnostics for server logs", 
   }
   assert(error instanceof StudyFetchError, "should throw StudyFetchError");
   assertEquals(error.code, "network");
-  assertEquals(error.stage, "mobile_watch_page");
+  assertEquals(error.stage, "watch_page");
   assertEquals(error.upstreamStatus, 503);
   assertEquals(error.failureKind, "http");
 });
