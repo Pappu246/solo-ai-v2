@@ -1192,7 +1192,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
               {tr('Add image')}
             </Button>
             <Button variant="ghost" size="sm" onClick={openDiagramEditor} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
-
+              {tr('Add diagram')}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => runInsert((doc, win) => insertTableAfter(doc, win))} leftIcon={<Plus className="w-3.5 h-3.5" />}>
               {tr('Insert table')}
