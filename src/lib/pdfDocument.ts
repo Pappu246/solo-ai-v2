@@ -221,19 +221,6 @@ function truncateWords(s: string, max: number): string {
 }
 
 /**
- * Derive a document title from its content when the user leaves the title
- * blank: the first markdown heading, then the first HTML heading, then the
- * first non-empty line, truncated to a readable length.
- *
- * Pasted HTML (ChatGPT/web/Word copy, possibly wrapped in clipboard fragment
- * markers) is handled carefully so raw markup never becomes the visible title:
- *   - The first HTML heading's *text* is used — not the raw markup — so
- *     adjacent elements never concatenate without separation.
- *   - HTML entities are decoded (`&amp;` → `&`) so the title never shows
- *     encoded markup.
- *   - Truncation happens on a word boundary, never mid-word.
- */
-/**
  * Remove fenced and indented code from title candidates. Markdown-looking
  * headings inside examples are content, not document titles.
  */
