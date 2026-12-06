@@ -65,6 +65,17 @@ describe('buildPrintableHtml', () => {
     expect(html).toContain('box-decoration-break: clone;');
   });
 
+  it('formats copied source-count artifacts in a saved conversation PDF', async () => {
+    const html = await buildPrintableHtml('Sources', msgs(
+      '## Reporting update\\n\\nglobalreporting.org+1\\n\\nSecurities and Exchange Board of India+3\\n\\nEquation: 1+1 = 2.',
+    ));
+    expect(html).toContain('<strong>Source:</strong> globalreporting.org');
+    expect(html).toContain('<strong>Source:</strong> Securities and Exchange Board of India');
+    expect(html).not.toContain('globalreporting.org+1');
+    expect(html).not.toContain('Securities and Exchange Board of India+3');
+    expect(html).toContain('Equation: 1+1 = 2.');
+  });
+
   it('keeps Hindi text intact and escapes the user message', async () => {
     const html = await buildPrintableHtml('चैट', msgs('यह **जवाब** है'));
     expect(html).toContain('आज की खबर &lt;b&gt;bold&lt;/b&gt; &amp; more');
