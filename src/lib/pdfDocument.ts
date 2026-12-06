@@ -242,7 +242,7 @@ function stripCodeBlocksForTitle(markdown: string): string {
   const tick = String.fromCharCode(96);
   let fence: { char: string; length: number } | null = null;
 
-  for (const line of markdown.split('\\n')) {
+  for (const line of markdown.split('\n')) {
     const rest = line.replace(/^ {0,3}/, '');
     const marker = rest.match(new RegExp('^(' + tick + '{3,}|~{3,})'))?.[1] ?? null;
 
@@ -254,14 +254,18 @@ function stripCodeBlocksForTitle(markdown: string): string {
       fence = { char: marker[0], length: marker.length };
       continue;
     }
-    if (/^(?: {4,}|\\t)/.test(line)) continue;
+    if (/^(?: {4,}|\t)/.test(line)) continue;
     kept.push(line);
   }
 
   // HTML code samples can contain apparent heading tags too.
-  return kept.join('\\n').replace(/<pre\\b[^>]*>[\\s\\S]*?<\\/pre>/gi, ' ');
+  return kept.join('\n').replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, ' ');
 }
 
+/**
+ * Derive a document title from content while ignoring headings inside code
+ * samples. Pasted HTML and clipboard fragment markers are supported.
+ */
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
   const text = (markdown || '').trim();
   if (!text) return fallback;
@@ -269,18 +273,18 @@ export function deriveTitle(markdown: string, fallback = 'Document'): string {
   const markerStripped = stripClipboardFragmentMarkers(text);
   const titleSource = stripCodeBlocksForTitle(markerStripped);
   // Candidate sources, best first: markdown heading → HTML heading → first line.
-  const mdHeading = titleSource.match(/^\\s{0,3}#{1,6}\\s+(.+)$/m);
-  const htmlHeading = titleSource.match(/<h[1-6]\\b[^>]*>([\\s\\S]*?)<\\/h[1-6]>/i);
-  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? titleSource.split('\\n').find(l => l.trim()) ?? '';
+  const mdHeading = titleSource.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const htmlHeading = titleSource.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? titleSource.split('\n').find(l => l.trim()) ?? '';
 
   const clean = decodeHtmlEntities(candidate)
     // Strip any remaining tags/comments. Tags become spaces so adjacent
     // element text never concatenates without separation.
-    .replace(/<!--[\\s\\S]*?-->/g, ' ')
-    .replace(/<\\/?[a-zA-Z][^>]*>/g, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
     // Drop markdown emphasis/heading markers that leaked into the candidate.
-    .replace(/[#*_\\x60>]+/g, ' ')
-    .replace(/\\s+/g, ' ')
+    .replace(/[#*_\x60>]+/g, ' ')
+    .replace(/\s+/g, ' ')
     .trim();
   return clean ? truncateWords(clean, 80) : fallback;
 }
