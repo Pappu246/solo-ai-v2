@@ -585,6 +585,36 @@ test.describe('PDF Studio', () => {
     await assertPreviewNotBlank(page);
   });
 
+  test('wrapped rich HTML title headings appear once in preview and printed PDF', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    const title = 'Wrapped Heading Title';
+    await pasteHtml(
+      page,
+      '<div class="report"><div class="content">'
+      + '<h1>Wrapped Heading Title</h1>'
+      + '<p>Intro paragraph stays in the document.</p>'
+      + '<h2>Quarterly Research &amp; Product Report</h2>'
+      + '<p>Section body text.</p>'
+      + '</div></div>',
+    );
+
+    const preview = page.frameLocator(PREVIEW_FRAME);
+    await expect(preview.locator('.doc-title')).toHaveText(title, { timeout: 15_000 });
+    await expect(preview.locator('.doc .body h1')).toHaveCount(0);
+    await expect(preview.locator('.doc .body h2')).toHaveText('Quarterly Research & Product Report');
+    await expect(preview.locator('.doc .body')).toContainText('Intro paragraph stays in the document.');
+    await expect(preview.locator('.doc .body')).not.toContainText('<h1>');
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ').replace(/\\s+/g, ' ');
+    expect(text.split(title)).toHaveLength(2);
+    expect(text).toContain('Quarterly Research & Product Report');
+    expect(text).toContain('Section body text.');
+    expect(text).not.toContain('<h1>');
+  });
+
   test('inline and display LaTeX render in the preview and the printed PDF', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
