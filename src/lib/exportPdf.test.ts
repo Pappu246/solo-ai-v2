@@ -1,10 +1,44 @@
 import { describe, it, expect } from 'vitest';
-import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml, decodeHtmlEntities, stripUnsafeHtmlElements, pdfUrlTransform } from './exportPdf';
+import { buildPrintableHtml, escapeHtml, stripClipboardFragmentMarkers, renderMarkdownToHtml, decodeHtmlEntities, stripUnsafeHtmlElements, pdfUrlTransform, normalizeStandaloneSourceCountArtifacts } from './exportPdf';
 
 const msgs = (assistant: string) => [
   { role: 'user' as const, content: 'आज की खबर <b>bold</b> & more', model_name: null, model: null },
   { role: 'assistant' as const, content: assistant, model_name: 'GPT OSS 120B', model: 'x' },
 ];
+
+describe('normalizeStandaloneSourceCountArtifacts', () => {
+  it('converts copied source-count suffixes into readable source attributions', () => {
+    const input = [
+      'globalreporting.org+1',
+      'Securities and Exchange Board of India+3',
+      'files.sciencebasedtargets.org+1',
+      'Google Cloud Documentation+2',
+    ].join('\\n');
+    expect(normalizeStandaloneSourceCountArtifacts(input)).toBe([
+      '**Source:** globalreporting.org',
+      '**Source:** Securities and Exchange Board of India',
+      '**Source:** files.sciencebasedtargets.org',
+      '**Source:** Google Cloud Documentation',
+    ].join('\\n'));
+  });
+
+  it('does not rewrite arithmetic, prose, list items, headings or citation counts embedded in sentences', () => {
+    const input = [
+      'Increase the target by 1+1 each year.',
+      'Question +1',
+      '- Google Cloud Documentation+2',
+      '# Securities and Exchange Board of India+3',
+      '> globalreporting.org+1',
+      'The result was published by Google Cloud Documentation+2 in the report.',
+    ].join('\\n');
+    expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
+  });
+
+  it('leaves source-like text inside fenced code blocks untouched', () => {
+    const input = 'Before\\n\\n\`\`\`text\\nglobalreporting.org+1\\nGoogle Cloud Documentation+2\\n\`\`\`\\n\\nAfter';
+    expect(normalizeStandaloneSourceCountArtifacts(input)).toBe(input);
+  });
+});
 
 describe('buildPrintableHtml', () => {
   it('renders headings, tables, lists and code as real HTML', async () => {
