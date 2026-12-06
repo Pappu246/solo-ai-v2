@@ -105,11 +105,11 @@ interface ImageReservation {
 }
 
 /** Turn pasted text or markdown into a polished, print-ready PDF. */
-export function PdfTool() {
+export function PdfTool({ initialContent = '', initialTitle = '' }: { initialContent?: string; initialTitle?: string } = {}) {
   const tr = useT();
   const { toast } = useToast();
-  const [text, setText] = useState('');
-  const [title, setTitle] = useState('');
+  const [text, setText] = useState(initialContent);
+  const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState('');
   const [footer, setFooter] = useState('');
   const [page, setPage] = useState<PdfPage>('a4');
