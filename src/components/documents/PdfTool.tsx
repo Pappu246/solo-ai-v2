@@ -1088,12 +1088,14 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
                     <span className="text-fg-subtle">{tr('Width (mm)')}</span>
                     <input aria-label={tr('Custom page width (mm)')} type="number" min={100} max={1000} step={1} value={customWidth}
                       onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomWidth(value); }}
+                      onBlur={() => setCustomWidth(value => Math.round(Math.min(1000, Math.max(100, Number.isFinite(value) ? value : 210))))}
                       className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
                   </label>
                   <label className="inline-flex items-center gap-1.5 text-xs">
                     <span className="text-fg-subtle">{tr('Height (mm)')}</span>
                     <input aria-label={tr('Custom page height (mm)')} type="number" min={100} max={1000} step={1} value={customHeight}
                       onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomHeight(value); }}
+                      onBlur={() => setCustomHeight(value => Math.round(Math.min(1000, Math.max(100, Number.isFinite(value) ? value : 297))))}
                       className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
                   </label>
                 </>
