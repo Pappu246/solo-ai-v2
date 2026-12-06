@@ -180,7 +180,7 @@ describe('buildDocumentBodyHtml title de-duplication', () => {
     });
 
     expect(html.match(/Research &amp; Development/g)).toHaveLength(1);
-    expect(html).not.toMatch(/<h1[^>]*>Research &amp; Development<\\/h1>/);
+    expect(html).not.toMatch(new RegExp('<h1[^>]*>Research &amp; Development</h1>'));
     expect(html).toContain('Intro paragraph.');
   });
 
@@ -191,7 +191,7 @@ describe('buildDocumentBodyHtml title de-duplication', () => {
     });
 
     expect(html).toContain('Intro before the title heading.');
-    expect(html).toMatch(/<h1[^>]*>Research &amp; Development<\\/h1>/);
+    expect(html).toMatch(new RegExp('<h1[^>]*>Research &amp; Development</h1>'));
   });
 
   it('keeps a different first heading inside pasted HTML containers', async () => {
