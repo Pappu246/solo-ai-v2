@@ -213,6 +213,7 @@ const HI: Record<string, string> = {
   'Review the changes before applying them.': 'लागू करने से पहले बदलाव जाँचें।',
   'Could not improve the document.': 'डॉक्यूमेंट में सुधार नहीं हो सका।',
   'The AI returned an empty document.': 'AI ने खाली डॉक्यूमेंट लौटाया।',
+  'The document changed while AI was working. Your edits were kept; run AI again.': 'AI के काम करते समय डॉक्यूमेंट बदल गया। आपकी एडिट सुरक्षित रखी गई; AI फिर से चलाएँ।',
   'AI improvements applied': 'AI के सुधार लागू हो गए',
   'Review AI changes': 'AI बदलाव जाँचें',
   'Review AI improvements': 'AI के सुधार जाँचें',
