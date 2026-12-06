@@ -615,6 +615,54 @@ test.describe('PDF Studio', () => {
     expect(text).not.toContain('<h1>');
   });
 
+  test('document templates apply coherent page, font and accent presets', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Preset test\n\nA short document to style.');
+
+    const template = page.getByRole('combobox', { name: 'Document template' });
+    await expect(template).toHaveValue('professional');
+    await template.selectOption('academic');
+    await expect(template).toHaveValue('academic');
+    let html = await previewHtml(page);
+    expect(html).toContain("Georgia, 'Times New Roman'");
+    expect(html).toContain('#1e3a8a');
+    await expect(page.getByRole('combobox', { name: 'Orientation' })).toHaveValue('portrait');
+    await expect(page.getByRole('combobox', { name: 'Margin' })).toHaveValue('24');
+
+    await template.selectOption('technical');
+    await expect(template).toHaveValue('technical');
+    html = await previewHtml(page);
+    expect(html).toContain('Consolas');
+    expect(html).toContain('#0f766e');
+  });
+
+  test('diagram builder validates Mermaid source before inserting a diagram', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Diagram document\n\nDiagram goes below.');
+
+    await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await expect(dialog).toBeVisible();
+    const source = dialog.getByRole('textbox', { name: 'Diagram source' });
+    await source.fill('this is definitely not a Mermaid diagram');
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('syntax is invalid');
+    expect(await editor(page).inputValue()).not.toContain('definitely not a Mermaid');
+
+    await source.fill('flowchart LR\n  A[Draft] --> B[Approved]');
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    const fence = String.fromCharCode(96).repeat(3);
+    await expect.poll(async () => (await editor(page).inputValue()).includes(fence + 'mermaid')).toBe(true);
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body img')).toHaveCount(1, { timeout: 15_000 });
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ');
+    expect(text).toContain('Diagram document');
+  });
+
   test('inline and display LaTeX render in the preview and the printed PDF', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
