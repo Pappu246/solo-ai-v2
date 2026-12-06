@@ -67,7 +67,7 @@ describe('buildPrintableHtml', () => {
 
   it('formats copied source-count artifacts in a saved conversation PDF', async () => {
     const html = await buildPrintableHtml('Sources', msgs(
-      '## Reporting update\\n\\nglobalreporting.org+1\\n\\nSecurities and Exchange Board of India+3\\n\\nEquation: 1+1 = 2.',
+      '## Reporting update\n\nglobalreporting.org+1\n\nSecurities and Exchange Board of India+3\n\nEquation: 1+1 = 2.',
     ));
     expect(html).toContain('<strong>Source:</strong> globalreporting.org');
     expect(html).toContain('<strong>Source:</strong> Securities and Exchange Board of India');
