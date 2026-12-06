@@ -252,7 +252,9 @@ function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
   if (normalizeForCompare(textContent(first.node)) !== normalizedTitle) return bodyHtml;
 
   first.parent.childNodes?.splice(first.index, 1);
-  return serialize(fragment);
+  // The fragment is still a parse5 DocumentFragment; the narrower local node
+  // shape above is used only for safe traversal and mutation.
+  return serialize(fragment as unknown as Parameters<typeof serialize>[0]);
 }
 
 /**
