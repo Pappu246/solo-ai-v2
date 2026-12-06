@@ -45,6 +45,12 @@ describe('print page layout', () => {
     expect(css).toContain('box-decoration-break: clone;');
   });
 
+  it('keeps display math overflow visible so wide equations are not silently clipped', () => {
+    const css = buildDocumentCss(base);
+    expect(css).toContain('.katex-display { margin: 8pt 0; }');
+    expect(css).not.toMatch(/\.katex-display[^}]*overflow:\s*hidden/i);
+  });
+
   it('prints exact custom dimensions and respects landscape orientation', () => {
     const portrait = buildDocumentCss({ ...base, page: 'custom', widthMm: 180, heightMm: 250 });
     expect(portrait).toContain('@page { size: 180mm 250mm; margin: 0; }');
