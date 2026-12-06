@@ -16,9 +16,10 @@ interface TopbarProps {
   /** When both are set, shows an export menu (Markdown download, PDF via print). */
   onExport?: () => void;
   onExportPdf?: () => void;
+  onOpenPdfStudio?: () => void;
 }
 
-export function Topbar({ title, models, selectedModel, onSelectModel, sidebarCollapsed, onOpenSidebar, onOpenMobileSidebar, disabled, onExport, onExportPdf }: TopbarProps) {
+export function Topbar({ title, models, selectedModel, onSelectModel, sidebarCollapsed, onOpenSidebar, onOpenMobileSidebar, disabled, onExport, onExportPdf, onOpenPdfStudio }: TopbarProps) {
   return (
     <header className="relative z-30 flex items-center justify-between min-h-14 pt-env px-2 sm:px-3 shrink-0 glass border-b border-border">
       <div className="flex items-center gap-1 min-w-0">
@@ -35,7 +36,7 @@ export function Topbar({ title, models, selectedModel, onSelectModel, sidebarCol
         )}
       </div>
       <div className="flex items-center gap-1 shrink-0">
-        {onExport && onExportPdf && <ExportMenu onMarkdown={onExport} onPdf={onExportPdf} />}
+        {onExport && onExportPdf && <ExportMenu onMarkdown={onExport} onPdf={onExportPdf} onOpenPdfStudio={onOpenPdfStudio} />}
         <ModelSelector models={models} selected={selectedModel} onSelect={onSelectModel} disabled={disabled} />
       </div>
     </header>
