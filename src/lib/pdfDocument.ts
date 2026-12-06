@@ -233,28 +233,57 @@ function truncateWords(s: string, max: number): string {
  *     encoded markup.
  *   - Truncation happens on a word boundary, never mid-word.
  */
+/**
+ * Remove fenced and indented code from title candidates. Markdown-looking
+ * headings inside examples are content, not document titles.
+ */
+function stripCodeBlocksForTitle(markdown: string): string {
+  const kept: string[] = [];
+  const tick = String.fromCharCode(96);
+  let fence: { char: string; length: number } | null = null;
+
+  for (const line of markdown.split('\\n')) {
+    const rest = line.replace(/^ {0,3}/, '');
+    const marker = rest.match(new RegExp('^(' + tick + '{3,}|~{3,})'))?.[1] ?? null;
+
+    if (fence) {
+      if (marker && marker[0] === fence.char && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = { char: marker[0], length: marker.length };
+      continue;
+    }
+    if (/^(?: {4,}|\\t)/.test(line)) continue;
+    kept.push(line);
+  }
+
+  // HTML code samples can contain apparent heading tags too.
+  return kept.join('\\n').replace(/<pre\\b[^>]*>[\\s\\S]*?<\\/pre>/gi, ' ');
+}
+
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
   const text = (markdown || '').trim();
   if (!text) return fallback;
 
-  // Candidate sources, best first: markdown heading → HTML heading → first line.
-  const mdHeading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
   const markerStripped = stripClipboardFragmentMarkers(text);
-  const htmlHeading = markerStripped.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
-  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? text.split('\n').find(l => l.trim()) ?? '';
+  const titleSource = stripCodeBlocksForTitle(markerStripped);
+  // Candidate sources, best first: markdown heading → HTML heading → first line.
+  const mdHeading = titleSource.match(/^\\s{0,3}#{1,6}\\s+(.+)$/m);
+  const htmlHeading = titleSource.match(/<h[1-6]\\b[^>]*>([\\s\\S]*?)<\\/h[1-6]>/i);
+  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? titleSource.split('\\n').find(l => l.trim()) ?? '';
 
   const clean = decodeHtmlEntities(candidate)
     // Strip any remaining tags/comments. Tags become spaces so adjacent
     // element text never concatenates without separation.
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
+    .replace(/<!--[\\s\\S]*?-->/g, ' ')
+    .replace(/<\\/?[a-zA-Z][^>]*>/g, ' ')
     // Drop markdown emphasis/heading markers that leaked into the candidate.
-    .replace(/[#*_`>]+/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/[#*_\\x60>]+/g, ' ')
+    .replace(/\\s+/g, ' ')
     .trim();
   return clean ? truncateWords(clean, 80) : fallback;
 }
-
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
 const MERMAID_RE = /```mermaid\s*\n([\s\S]*?)```/g;
 
