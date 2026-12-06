@@ -201,7 +201,7 @@ const HI: Record<string, string> = {
   'Formal papers and research notes': 'औपचारिक पेपर और रिसर्च नोट्स के लिए',
   'Compact, distraction-free pages': 'कम जगह में साफ और सरल पेज',
   'Code, technical notes and specifications': 'कोड, टेक्निकल नोट्स और स्पेसिफिकेशन के लिए',
-  'Close': 'बंद करें',
+
   'Template': 'टेम्पलेट',
   'Document template': 'डॉक्यूमेंट टेम्पलेट',
   'Custom': 'कस्टम',
