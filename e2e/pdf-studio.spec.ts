@@ -1742,7 +1742,7 @@ test.describe('PDF Studio', () => {
     release();
 
     await expect(page.getByRole('button', { name: 'Improving…' })).toBeHidden({ timeout: 15_000 });
-    await expect(editor(page)).toHaveValue(/These new edits must not be overwritten\\./);
+    await expect(editor(page)).toHaveValue(/These new edits must not be overwritten/);
     await expect(page.getByRole('dialog', { name: 'Review AI changes' })).toHaveCount(0);
   });
 
