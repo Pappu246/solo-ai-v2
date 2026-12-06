@@ -104,7 +104,7 @@ export async function buildDocumentBodyHtml(
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
   // Trim blank lines only; leading indentation can be meaningful Markdown code.
-  const body = (markdown || '').replace(/^(?:[ \\t]*\\r?\\n)+|(?:\\r?\\n[ \\t]*)+$/g, '');
+  const body = (markdown || '').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
   const header =
     `<h1 class="doc-title">${escapeHtml(title)}</h1>` +
     (template.subtitle ? `<p class="doc-subtitle">${escapeHtml(template.subtitle)}</p>` : '') +
