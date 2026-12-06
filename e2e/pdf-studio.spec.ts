@@ -338,6 +338,8 @@ async function printPdf(
     landscape?: boolean;
     images?: Record<string, Buffer>;
     printBackground?: boolean;
+    /** Exercise Chromium's automatic print headers/footers as a regression gate. */
+    displayHeaderFooter?: boolean;
   } = {},
 ): Promise<Buffer> {
   // Read the LIVE preview DOM so printed output reflects in-preview edits.
@@ -347,11 +349,13 @@ async function printPdf(
   // page 1 of the print output). Also strip loading="lazy" from <img> tags:
   // lazy images are not fetched before page.pdf() runs, so they never get
   // embedded as XObjects in the printed output.
-  const docHtml = srcdoc
+  const withoutTitle = opts.displayHeaderFooter
+    ? srcdoc
+    : srcdoc.replace(/<title>[\s\S]*?<\/title>/i, '');
+  const docHtml = withoutTitle
     .replace(/<style>\s*body \{ position: relative; \}[\s\S]*?<\/style>/g, '')
     .replace(/<div class="pdf-page-guides"[^>]*>[\s\S]*?<\/div>/g, '')
     .replace(/<style>\s*\.doc \.body[\s\S]*?<\/style>/g, '')
-    .replace(/<title>[\s\S]*?<\/title>/i, '')
     .replace(/\s+loading="lazy"/gi, '');
 
   // Serve the document and test images over a real HTTP server. Chromium's
@@ -408,6 +412,7 @@ async function printPdf(
     format: opts.format ?? 'A4',
     landscape: opts.landscape ?? false,
     printBackground: opts.printBackground ?? true,
+    displayHeaderFooter: opts.displayHeaderFooter ?? false,
   });
   await printPage.close();
   server.close();
@@ -1927,6 +1932,28 @@ test.describe('PDF Studio', () => {
     expect(text).toContain('Only document content prints.');
     expect(text).not.toContain('PDF & Documents');
     expect(text).not.toContain('Download PDF');
+  });
+
+  test('browser title, URL, date and page counters are suppressed from printed PDFs', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('## Header-Free Print\n\nOnly the document body should be visible.');
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('body')).toContainText('Header-Free Print', { timeout: 15_000 });
+    await page.locator(PREVIEW_FRAME).evaluate((frame) => {
+      const doc = (frame as HTMLIFrameElement).contentDocument;
+      if (doc) doc.title = 'Unwanted Browser Header Title';
+    });
+
+    // Explicitly ask Chromium to generate its automatic header/footer. A zero
+    // @page margin must suppress the browser's title, URL, date and page count.
+    const buffer = await printPdf(page, { displayHeaderFooter: true });
+    const text = (await extractPdfText(buffer)).join(' ');
+    expect(text).toContain('Header-Free Print');
+    expect(text).toContain('Only the document body should be visible.');
+    expect(text).not.toContain('Unwanted Browser Header Title');
+    expect(text).not.toMatch(/https?:\\/\\/127\\.0\\.0\\.1/);
+    expect(text).not.toMatch(/\\b1\\s*(?:\\/|of)\\s*1\\b/i);
   });
 
   test('B1: printed text is selectable and searchable (vector, not raster)', async ({ page, app }) => {
