@@ -1427,9 +1427,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
           <div className="w-full max-w-2xl rounded-lg border border-border bg-card p-5 shadow-xl">
             <h3 className="text-sm font-semibold mb-1">{tr('Create diagram')}</h3>
             <p className="text-xs text-fg-subtle mb-3">{tr('Choose a starting structure, describe what you want, or edit the Mermaid source directly. Validate before insertion.')}</p>
-            <label className="mb-3 block">
-              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Describe your diagram')}</span>
-              <textarea rows={2} maxLength={1200} value={diagramPrompt} onChange={e => setDiagramPrompt(e.target.value)}
+            <div className="mb-3">
+              <label htmlFor="pdf-diagram-description" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Describe your diagram')}</label>
+              <textarea id="pdf-diagram-description" rows={2} maxLength={1200} value={diagramPrompt} onChange={e => setDiagramPrompt(e.target.value)}
                 aria-label={tr('Diagram description')}
                 placeholder={tr('Example: Show a user signing in, the app checking credentials, and a dashboard opening.')}
                 className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
@@ -1439,7 +1439,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
                 </Button>
                 {diagramAiBusy && <Button variant="ghost" size="sm" onClick={closeDiagramEditor}>{tr('Cancel generation')}</Button>}
               </div>
-            </label>
+            </div>
             <label className="block mb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Diagram type')}</span>
               <select aria-label={tr('Diagram type')} value={diagramEditor.kind} onChange={e => changeDiagramKind(e.target.value as DiagramKind)} className="mt-1 w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm">
