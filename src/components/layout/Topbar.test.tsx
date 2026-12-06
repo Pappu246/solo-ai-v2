@@ -51,6 +51,17 @@ describe('Topbar', () => {
     expect(header.className).toContain('z-30');
   });
 
+  it('offers a direct handoff from chat to PDF Studio', async () => {
+    const user = userEvent.setup();
+    const onOpenPdfStudio = vi.fn();
+    render(<Topbar {...defaultProps} onExport={vi.fn()} onExportPdf={vi.fn()} onOpenPdfStudio={onOpenPdfStudio} />);
+
+    await user.click(screen.getByRole('button', { name: 'Export chat' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Open in PDF Studio' }));
+
+    expect(onOpenPdfStudio).toHaveBeenCalledTimes(1);
+  });
+
   it('updates the model label after picking a new model', async () => {
     const user = userEvent.setup();
     const onSelectModel = vi.fn();
