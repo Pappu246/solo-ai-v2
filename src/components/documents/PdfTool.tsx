@@ -796,6 +796,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   };
 
   const runAiEnhancement = async () => {
+    // Flush any pending WYSIWYG serialization before taking the source snapshot.
+    serializePreview();
     const original = textRef.current;
     if (!original.trim()) {
       toast({ title: tr('Add some text first.'), tone: 'error' });
@@ -822,6 +824,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
       if (!generated.trim()) throw new Error(tr('The AI returned an empty document.'));
       const restored = restorePdfEmbeddedImages(generated.trim(), protectedDoc.images);
       if (controller.signal.aborted) return;
+      // Flush the WYSIWYG debounce too: preview edits may not have reached
+      // textRef yet if the model responds within the 250ms serialization window.
+      serializePreview();
       // Never offer a stale draft that could overwrite edits made while the
       // model was responding. The user can simply run the enhancement again.
       if (textRef.current !== original) {
