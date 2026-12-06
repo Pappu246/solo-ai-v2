@@ -103,15 +103,16 @@ export async function buildDocumentBodyHtml(
   lang = 'en',
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
-  const body = (markdown || '').trim();
+  // Trim blank lines only; leading indentation can be meaningful Markdown code.
+  const body = (markdown || '').replace(/^(?:[ \\t]*\\r?\\n)+|(?:\\r?\\n[ \\t]*)+$/g, '');
   const header =
     `<h1 class="doc-title">${escapeHtml(title)}</h1>` +
     (template.subtitle ? `<p class="doc-subtitle">${escapeHtml(template.subtitle)}</p>` : '') +
     `<div class="doc-rule"></div>`;
-  const renderedBody = body ? await renderMarkdownToHtml(body) : '';
+  const renderedBody = body.trim() ? await renderMarkdownToHtml(body) : '';
   // Drop a leading H1 that repeats the title so the title is never printed
   // twice at the top of the document.
-  const content = body ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
+  const content = body.trim() ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
   const footer = template.footer
     ? `<div class="doc-footer">${escapeHtml(template.footer)}</div>`
     : '';
