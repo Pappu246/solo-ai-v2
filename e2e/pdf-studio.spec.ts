@@ -1953,7 +1953,8 @@ test.describe('PDF Studio', () => {
     expect(text).toContain('Only the document body should be visible.');
     expect(text).not.toContain('Unwanted Browser Header Title');
     expect(text).not.toContain('127.0.0.1');
-    expect(text).not.toMatch(/\\b1\\s*(?:\\/|of)\\s*1\\b/i);
+    expect(text).not.toContain('1/1');
+    expect(text).not.toContain('1 of 1');
   });
 
   test('B1: printed text is selectable and searchable (vector, not raster)', async ({ page, app }) => {
