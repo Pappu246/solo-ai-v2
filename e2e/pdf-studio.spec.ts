@@ -1956,7 +1956,7 @@ test.describe('PDF Studio', () => {
       '```text',
       'globalreporting.org+1',
       '```',
-    ].join('\\n'));
+    ].join('\n'));
 
     await expect(async () => {
       const html = await previewHtml(page);
