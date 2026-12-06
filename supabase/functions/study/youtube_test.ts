@@ -9,6 +9,7 @@ import {
   cleanCaptionText,
   extractJsonArray,
   fetchTranscript,
+  fetchVideoInfo,
   parseTimedTextXml,
   parseVideoId,
   parseWatchPage,
