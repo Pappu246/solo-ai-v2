@@ -1705,7 +1705,7 @@ test.describe('PDF Studio', () => {
       });
       expect(width).toBe('250mm');
       const html = await previewHtml(page);
-      expect(html).toContain('@page { size: 180mm 250mm landscape; margin: 0; }');
+      expect(html).toContain('@page { size: 250mm 180mm; margin: 0; }');
     }).toPass({ timeout: 15_000 });
   });
 
