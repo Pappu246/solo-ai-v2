@@ -8,6 +8,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   PAGE_DIMS_MM,
+  buildDocumentCss,
   deriveTitle,
   buildDocumentBodyHtml,
 } from './pdfDocument';
@@ -18,6 +19,26 @@ describe('page geometry', () => {
     expect(PAGE_DIMS_MM.letter).toEqual({ width: 215.9, height: 279.4 });
     expect(PAGE_DIMS_MM.a3).toEqual({ width: 297, height: 420 });
     expect(PAGE_DIMS_MM.legal).toEqual({ width: 215.9, height: 355.6 });
+  });
+});
+
+describe('print page layout', () => {
+  const base = { page: 'a4' as const, margin: 16, font: 'sans' as const, accent: '#4f46e5' };
+
+  it('suppresses browser headers and footers while preserving the selected content margin', () => {
+    const css = buildDocumentCss(base);
+    expect(css).toContain('@page { size: A4; margin: 0; }');
+    expect(css).toContain('@media print');
+    expect(css).toContain('.doc {');
+    expect(css).toContain('padding: 16mm;');
+    expect(css).toContain('-webkit-box-decoration-break: clone;');
+    expect(css).toContain('box-decoration-break: clone;');
+  });
+
+  it('keeps the selected page size and orientation with zero browser margins', () => {
+    const css = buildDocumentCss({ ...base, page: 'letter', margin: 24, orientation: 'landscape' });
+    expect(css).toContain('@page { size: 8.5in 11in landscape; margin: 0; }');
+    expect(css).toContain('padding: 24mm;');
   });
 });
 
