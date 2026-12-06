@@ -175,6 +175,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const reservationsRef = useRef<Set<ImageReservation>>(new Set());
   const readersRef = useRef<Set<FileReader>>(new Set());
   const aiAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { aiAbortRef.current?.abort(); }, []);
 
   const inFlightTotal = useCallback(() => {
     let sum = 0;
