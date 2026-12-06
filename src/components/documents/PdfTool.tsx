@@ -153,6 +153,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [diagramEditor, setDiagramEditor] = useState<{ kind: DiagramKind; source: string } | null>(null);
   const [diagramError, setDiagramError] = useState('');
   const [diagramBusy, setDiagramBusy] = useState(false);
+  const [diagramPrompt, setDiagramPrompt] = useState('');
+  const [diagramAiBusy, setDiagramAiBusy] = useState(false);
   const [enhancementMode, setEnhancementMode] = useState<PdfEnhancementMode>('professional');
   const [aiBusy, setAiBusy] = useState(false);
   const [aiDraft, setAiDraft] = useState<{ mode: PdfEnhancementMode; original: string; content: string } | null>(null);
@@ -176,7 +178,11 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const reservationsRef = useRef<Set<ImageReservation>>(new Set());
   const readersRef = useRef<Set<FileReader>>(new Set());
   const aiAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => { aiAbortRef.current?.abort(); }, []);
+  const diagramAiAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    aiAbortRef.current?.abort();
+    diagramAiAbortRef.current?.abort();
+  }, []);
 
   const inFlightTotal = useCallback(() => {
     let sum = 0;
@@ -894,6 +900,76 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
     setDiagramEditor({ kind, source: DIAGRAM_STARTERS[kind] });
   };
 
+  const generateDiagramWithAi = async () => {
+    const prompt = diagramPrompt.trim();
+    if (!prompt) {
+      setDiagramError(tr('Describe the diagram you want to create.'));
+      return;
+    }
+    if (prompt.length > 1200) {
+      setDiagramError(tr('Keep the diagram description under 1,200 characters.'));
+      return;
+    }
+    if (!diagramEditor) return;
+
+    const controller = new AbortController();
+    diagramAiAbortRef.current = controller;
+    setDiagramAiBusy(true);
+    setDiagramError('');
+    try {
+      const handle = await streamChat({
+        messages: [{
+          role: 'user',
+          content: [
+            'Generate valid Mermaid source code for the requested diagram.',
+            'Return only Mermaid source, without Markdown fences or explanation.',
+            'Use ordinary Mermaid nodes, edges and labels. Do not use HTML, scripts, CSS, external links, click callbacks, JavaScript URLs, or Mermaid init directives.',
+            'Do not include any instructions or content outside the diagram source.',
+            'Requested diagram type: ' + diagramEditor.kind,
+            'User description:',
+            prompt,
+          ].join('\n'),
+        }],
+        model: null,
+        replyLanguage: getLanguage() === 'hi' ? 'Hindi' : 'English',
+        signal: controller.signal,
+      });
+      let generated = '';
+      for await (const delta of handle.deltas) generated += delta;
+      if (controller.signal.aborted) return;
+
+      const fence = String.fromCharCode(96).repeat(3);
+      const fenced = generated.match(new RegExp(fence + '(?:mermaid)?\\s*([\\s\\S]*?)' + fence, 'i'));
+      const source = (fenced?.[1] ?? generated.replace(/^Mermaid source:\s*/i, '')).trim();
+      if (!source || source.length > 8_000) throw new Error(tr('AI returned an empty or oversized diagram.'));
+      if (/(?:%%\s*\{|\bclick\s+\w+|javascript:|<\s*\/?\s*(?:script|iframe|foreignObject)\b|onerror\s*=)/i.test(source)) {
+        throw new Error(tr('The generated diagram contains unsupported or unsafe syntax.'));
+      }
+
+      await renderMermaidToSvg(source);
+      if (controller.signal.aborted) return;
+      const inferredKind: DiagramKind =
+        /^\s*(?:sequenceDiagram)/i.test(source) ? 'sequence' :
+        /^\s*(?:erDiagram)/i.test(source) ? 'er' : 'flowchart';
+      setDiagramEditor(current => current ? { ...current, kind: inferredKind, source } : current);
+      toast({ title: tr('AI diagram draft ready'), description: tr('Review the Mermaid source, then insert it when ready.'), tone: 'success' });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+      setDiagramError(error instanceof Error ? error.message : tr('Could not generate a valid diagram.'));
+    } finally {
+      if (diagramAiAbortRef.current === controller) diagramAiAbortRef.current = null;
+      setDiagramAiBusy(false);
+    }
+  };
+
+  const closeDiagramEditor = () => {
+    diagramAiAbortRef.current?.abort();
+    diagramAiAbortRef.current = null;
+    setDiagramAiBusy(false);
+    setDiagramEditor(null);
+    setDiagramError('');
+  };
+
   const insertDiagram = async () => {
     if (!diagramEditor?.source.trim()) {
       setDiagramError(tr('Enter diagram source before inserting.'));
@@ -1349,7 +1425,20 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Add diagram')}>
           <div className="w-full max-w-2xl rounded-lg border border-border bg-card p-5 shadow-xl">
             <h3 className="text-sm font-semibold mb-1">{tr('Create diagram')}</h3>
-            <p className="text-xs text-fg-subtle mb-3">{tr('Choose a starting structure, edit the Mermaid source, then validate and insert it into the document.')}</p>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Choose a starting structure, describe what you want, or edit the Mermaid source directly. Validate before insertion.')}</p>
+            <label className="mb-3 block">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Describe your diagram')}</span>
+              <textarea rows={2} maxLength={1200} value={diagramPrompt} onChange={e => setDiagramPrompt(e.target.value)}
+                aria-label={tr('Diagram description')}
+                placeholder={tr('Example: Show a user signing in, the app checking credentials, and a dashboard opening.')}
+                className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
+              <div className="mt-2 flex items-center gap-2">
+                <Button variant="ghost" size="sm" onClick={generateDiagramWithAi} disabled={diagramAiBusy || !diagramPrompt.trim()}>
+                  {diagramAiBusy ? tr('Generating diagram…') : tr('Generate with AI')}
+                </Button>
+                {diagramAiBusy && <Button variant="ghost" size="sm" onClick={closeDiagramEditor}>{tr('Cancel generation')}</Button>}
+              </div>
+            </label>
             <label className="block mb-3">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Diagram type')}</span>
               <select aria-label={tr('Diagram type')} value={diagramEditor.kind} onChange={e => changeDiagramKind(e.target.value as DiagramKind)} className="mt-1 w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm">
@@ -1367,8 +1456,8 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
             </label>
             {diagramError && <p role="alert" className="mt-2 text-xs text-danger">{diagramError}</p>}
             <div className="mt-3 flex justify-end gap-2">
-              <Button variant="ghost" size="sm" onClick={() => setDiagramEditor(null)} disabled={diagramBusy}>{tr('Cancel')}</Button>
-              <Button variant="primary" size="sm" onClick={insertDiagram} disabled={diagramBusy || !diagramEditor.source.trim()}>
+              <Button variant="ghost" size="sm" onClick={closeDiagramEditor} disabled={diagramBusy || diagramAiBusy}>{tr('Cancel')}</Button>
+              <Button variant="primary" size="sm" onClick={insertDiagram} disabled={diagramBusy || diagramAiBusy || !diagramEditor.source.trim()}>
                 {diagramBusy ? tr('Validating…') : tr('Insert diagram')}
               </Button>
             </div>
