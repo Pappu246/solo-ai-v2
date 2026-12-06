@@ -1,4 +1,5 @@
 import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFragmentMarkers } from './exportPdf';
+import { parseFragment, serialize } from 'parse5';
 
 export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
 export type PdfFont = 'sans' | 'serif' | 'mono';
@@ -203,12 +204,55 @@ function normalizeForCompare(s: string): string {
 function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
   const normalizedTitle = normalizeForCompare(title);
   if (!normalizedTitle) return bodyHtml;
-  // The title block already renders the title, so a leading heading that
-  // repeats it (h1 from `#`, h2 from `##`, etc.) would duplicate it at the
-  // top of the document. Strip any matching leading heading level.
-  const m = bodyHtml.match(/^\s*<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
-  if (!m || normalizeForCompare(m[1]) !== normalizedTitle) return bodyHtml;
-  return bodyHtml.slice(m[0].length).replace(/^\s+/, '');
+
+  type HtmlNode = {
+    nodeName: string;
+    tagName?: string;
+    value?: string;
+    childNodes?: HtmlNode[];
+  };
+
+  // Parse instead of relying on an anchored regex: copied web/Word content
+  // commonly wraps the first heading in one or more layout containers.
+  const fragment = parseFragment(bodyHtml) as unknown as HtmlNode;
+  const structuralWrappers = new Set(['div', 'main', 'section', 'article', 'header', 'footer']);
+
+  const textContent = (node: HtmlNode): string => {
+    if (node.nodeName === '#text') return node.value ?? '';
+    return (node.childNodes ?? []).map(textContent).join('');
+  };
+
+  const firstMeaningfulNode = (
+    parent: HtmlNode,
+  ): { parent: HtmlNode; index: number; node: HtmlNode } | null => {
+    const children = parent.childNodes ?? [];
+    for (let index = 0; index < children.length; index++) {
+      const node = children[index];
+      if (node.nodeName === '#comment') continue;
+      if (node.nodeName === '#text') {
+        if ((node.value ?? '').trim()) return { parent, index, node };
+        continue;
+      }
+
+      const tag = (node.tagName ?? '').toLowerCase();
+      if (!tag) continue;
+      if (structuralWrappers.has(tag)) {
+        const nested = firstMeaningfulNode(node);
+        if (nested) return nested;
+        continue;
+      }
+      return { parent, index, node };
+    }
+    return null;
+  };
+
+  const first = firstMeaningfulNode(fragment);
+  const tag = (first?.node.tagName ?? '').toLowerCase();
+  if (!first || !/^h[1-6]$/.test(tag)) return bodyHtml;
+  if (normalizeForCompare(textContent(first.node)) !== normalizedTitle) return bodyHtml;
+
+  first.parent.childNodes?.splice(first.index, 1);
+  return serialize(fragment);
 }
 
 /**
