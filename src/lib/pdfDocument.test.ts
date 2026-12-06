@@ -120,6 +120,17 @@ describe('deriveTitle', () => {
   });
 });
 
+describe('buildDocumentBodyHtml preserves Markdown indentation', () => {
+  it('keeps a leading indented code block as code instead of trimming it into prose', async () => {
+    const html = await buildDocumentBodyHtml('    const value = 1;\\n    console.log(value);\\n', {
+      page: 'a4', margin: 16, font: 'sans', accent: '#4f46e5', title: 'Code Sample',
+    });
+    expect(html).toContain('<pre><code');
+    expect(html).toContain('const value = 1;');
+    expect(html).toContain('console.log(value);');
+  });
+});
+
 describe('buildDocumentBodyHtml title de-duplication', () => {
   it('removes a leading H1 that repeats the title', async () => {
     const html = await buildDocumentBodyHtml('# Same Title\n\nBody text.', {
