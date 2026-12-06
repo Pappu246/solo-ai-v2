@@ -100,11 +100,11 @@ const DIAGRAM_STARTERS = {
 } as const;
 type DiagramKind = keyof typeof DIAGRAM_STARTERS;
 
-const PDF_PRESETS: { id: string; label: string; font: PdfFont; accent: string; margin: number }[] = [
-  { id: 'professional', label: 'Professional', font: 'sans', accent: '#4f46e5', margin: 16 },
-  { id: 'academic', label: 'Academic', font: 'serif', accent: '#1e3a8a', margin: 24 },
-  { id: 'minimal', label: 'Minimal', font: 'sans', accent: '#374151', margin: 12 },
-  { id: 'technical', label: 'Technical', font: 'mono', accent: '#0f766e', margin: 16 },
+const PDF_PRESETS: { id: string; label: string; description: string; font: PdfFont; accent: string; margin: number }[] = [
+  { id: 'professional', label: 'Professional', description: 'Balanced reports and business documents', font: 'sans', accent: '#4f46e5', margin: 16 },
+  { id: 'academic', label: 'Academic', description: 'Formal papers and research notes', font: 'serif', accent: '#1e3a8a', margin: 24 },
+  { id: 'minimal', label: 'Minimal', description: 'Compact, distraction-free pages', font: 'sans', accent: '#374151', margin: 12 },
+  { id: 'technical', label: 'Technical', description: 'Code, technical notes and specifications', font: 'mono', accent: '#0f766e', margin: 16 },
 ];
 
 /**
@@ -135,6 +135,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [font, setFont] = useState<PdfFont>('sans');
   const [accent, setAccent] = useState<string>(ACCENT_PRESETS[0].value);
   const [preset, setPreset] = useState('professional');
+  const [templateGalleryOpen, setTemplateGalleryOpen] = useState(false);
   const [customAccent, setCustomAccent] = useState('');
   const [zoom, setZoom] = useState(1);
   const [preview, setPreview] = useState('');
@@ -1089,6 +1090,9 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
                   {PDF_PRESETS.map(item => <option key={item.id} value={item.id}>{tr(item.label)}</option>)}
                 </select>
               </label>
+              <Button variant="ghost" size="sm" onClick={() => setTemplateGalleryOpen(true)}>
+                {tr('Browse templates')}
+              </Button>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Page')}</span>
                 <select value={page} onChange={e => { setPage(e.target.value as PdfPage); setPreset('custom'); }}
@@ -1296,6 +1300,49 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
           )}
         </div>
       </div>
+
+      {/* Template gallery with visual previews of the document presets. */}
+      {templateGalleryOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Browse templates')}>
+          <div className="w-full max-w-3xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold">{tr('Choose a document template')}</h3>
+                <p className="mt-1 text-xs text-fg-subtle">{tr('Select a starting style. You can still customize every setting afterwards.')}</p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setTemplateGalleryOpen(false)}>{tr('Close')}</Button>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {PDF_PRESETS.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-label={tr('Use template') + ' ' + tr(item.label)}
+                  onClick={() => { applyPreset(item.id); setTemplateGalleryOpen(false); }}
+                  className={cn('rounded-lg border p-3 text-left transition hover:border-accent focus:outline-none focus:ring-2 focus:ring-accent/40', preset === item.id ? 'border-accent bg-accent/5' : 'border-border bg-surface')}
+                >
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="h-3 w-3 rounded-full" style={{ background: item.accent }} />
+                    <span className="text-sm font-semibold">{tr(item.label)}</span>
+                    <span className="ml-auto text-[10px] text-fg-subtle">{item.margin} mm</span>
+                  </div>
+                  <div className="rounded-md border border-gray-200 bg-white p-3 shadow-sm">
+                    <div className="mb-1 text-sm font-bold" style={{ color: item.accent, fontFamily: item.font === 'serif' ? "Georgia, 'Times New Roman', serif" : item.font === 'mono' ? "Consolas, monospace" : "Arial, sans-serif" }}>
+                      {tr('Sample document')}
+                    </div>
+                    <div className="mb-2 h-0.5 w-full" style={{ background: item.accent }} />
+                    <div className="mb-1 h-1.5 w-4/5 rounded bg-gray-200" />
+                    <div className="mb-1 h-1.5 w-full rounded bg-gray-100" />
+                    <div className="h-1.5 w-3/5 rounded bg-gray-100" />
+                  </div>
+                  <p className="mt-2 text-xs text-fg-subtle">{tr(item.description)}</p>
+                  <p className="mt-1 text-[10px] text-fg-subtle">{tr('Font')}: {tr(item.font === 'serif' ? 'Serif' : item.font === 'mono' ? 'Mono' : 'Sans')} · {tr('Margin')}: {item.margin} mm</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Diagram builder — validate Mermaid before inserting it into the document. */}
       {diagramEditor && (
