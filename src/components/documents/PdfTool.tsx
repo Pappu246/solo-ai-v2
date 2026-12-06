@@ -154,7 +154,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
   const [diagramBusy, setDiagramBusy] = useState(false);
   const [enhancementMode, setEnhancementMode] = useState<PdfEnhancementMode>('professional');
   const [aiBusy, setAiBusy] = useState(false);
-  const [aiDraft, setAiDraft] = useState<{ mode: PdfEnhancementMode; content: string } | null>(null);
+  const [aiDraft, setAiDraft] = useState<{ mode: PdfEnhancementMode; original: string; content: string } | null>(null);
   const mathTargetRef = useRef<HTMLElement | null>(null);
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -822,7 +822,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
       if (!generated.trim()) throw new Error(tr('The AI returned an empty document.'));
       const restored = restorePdfEmbeddedImages(generated.trim(), protectedDoc.images);
       if (controller.signal.aborted) return;
-      setAiDraft({ mode: enhancementMode, content: restored });
+      setAiDraft({ mode: enhancementMode, original, content: restored });
       toast({ title: tr('AI draft ready'), description: tr('Review the changes before applying them.'), tone: 'success' });
     } catch (error) {
       if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) return;
@@ -1313,8 +1313,15 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Review AI changes')}>
           <div className="w-full max-w-3xl rounded-lg border border-border bg-card p-5 shadow-xl">
             <h3 className="text-sm font-semibold mb-1">{tr('Review AI improvements')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Mode')}: {tr(aiDraft.mode === 'proofread' ? 'Proofread' : aiDraft.mode === 'structure' ? 'Improve structure' : 'Professional')}</p>
             <p className="text-xs text-fg-subtle mb-3">{tr('Your original document is unchanged until you apply this reviewed draft. You can edit the draft below first.')}</p>
+            <details className="mb-3 rounded-md border border-border bg-canvas">
+              <summary className="cursor-pointer px-3 py-2 text-xs font-medium">{tr('View original document')}</summary>
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words border-t border-border px-3 py-2 text-xs">{aiDraft.original}</pre>
+            </details>
+            <label className="block text-xs font-semibold text-fg-muted mb-1" htmlFor="pdf-ai-revised">{tr('Revised draft')}</label>
             <textarea
+              id="pdf-ai-revised"
               value={aiDraft.content}
               onChange={e => setAiDraft(current => current ? { ...current, content: e.target.value } : current)}
               aria-label={tr('AI revised document')}
