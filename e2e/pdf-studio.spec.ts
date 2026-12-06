@@ -627,9 +627,14 @@ test.describe('PDF Studio', () => {
 
     const template = page.getByRole('combobox', { name: 'Document template' });
     await expect(template).toHaveValue('professional');
-    await template.selectOption('academic');
-    await expect(template).toHaveValue('academic');
     const preview = page.frameLocator(PREVIEW_FRAME);
+
+    await page.getByRole('button', { name: 'Browse templates' }).click();
+    const gallery = page.getByRole('dialog', { name: 'Browse templates' });
+    await expect(gallery).toBeVisible();
+    await gallery.getByRole('button', { name: 'Use template Academic' }).click();
+    await expect(gallery).toBeHidden();
+    await expect(template).toHaveValue('academic');
     await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
       .toContain('Georgia');
     await expect.poll(async () => preview.locator('.doc-title').evaluate(el => getComputedStyle(el).color))
@@ -637,7 +642,8 @@ test.describe('PDF Studio', () => {
     await expect(page.getByRole('combobox', { name: 'Orientation' })).toHaveValue('portrait');
     await expect(page.getByRole('combobox', { name: 'Margin' })).toHaveValue('24');
 
-    await template.selectOption('technical');
+    await page.getByRole('button', { name: 'Browse templates' }).click();
+    await page.getByRole('dialog', { name: 'Browse templates' }).getByRole('button', { name: 'Use template Technical' }).click();
     await expect(template).toHaveValue('technical');
     await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
       .toContain('Consolas');
