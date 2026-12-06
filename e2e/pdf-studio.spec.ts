@@ -2233,6 +2233,28 @@ test.describe('PDF Studio', () => {
     await assertPreviewNotBlank(page);
   });
 
+  test('table header rows repeat when a table continues onto the next printed page', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    const rows = Array.from({ length: 85 }, (_, index) =>
+      \`| Metric \${index + 1} | A detailed description for row \${index + 1} that keeps the table readable | Reviewed |\`,
+    ).join('\n');
+    await editor(page).fill(
+      '# Multi-page table\n\n'
+      + '| Metric | Description | Status |\n'
+      + '| --- | --- | --- |\n'
+      + rows,
+    );
+
+    const pdf = await printPdf(page);
+    const pages = await extractPdfText(pdf);
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages[0]).toContain('Metric');
+    expect(pages[1]).toContain('Metric');
+    expect(pages[1]).toContain('Description');
+    expect(pages[1]).toContain('Status');
+  });
+
   test('B1: A4 and Letter print output have correct page sizes', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
