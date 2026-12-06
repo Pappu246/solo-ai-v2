@@ -892,6 +892,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
 
   const openDiagramEditor = () => {
     setDiagramError('');
+    setDiagramPrompt('');
     setDiagramEditor({ kind: 'flowchart', source: DIAGRAM_STARTERS.flowchart });
   };
 
