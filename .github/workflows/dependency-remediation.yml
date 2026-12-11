@@ -25,12 +25,17 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Use stable npm CLI and apply non-breaking security updates
+      - name: Pin patched development dependency versions
         run: |
           npm install --global npm@10.9.4
-          node --version
           npm --version
-          npm audit fix
+          npm pkg set \
+            'devDependencies.typescript-eslint=^8.75.0' \
+            'devDependencies.vitest=^4.1.12' \
+            'overrides.cross-spawn=7.1.2' \
+            'overrides.ws=8.23.2' \
+            'overrides.minimatch=11.0.12'
+          npm install --package-lock-only --ignore-scripts
       - name: Verify full dependency audit
         shell: bash
         run: |
