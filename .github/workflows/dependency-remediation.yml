@@ -1,0 +1,66 @@
+name: Temporary dependency remediation
+
+on:
+  push:
+    branches: ["fix/pdf-export-print-metadata"]
+    paths:
+      - ".github/workflows/dependency-remediation.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pdf-dependency-remediation
+  cancel-in-progress: false
+
+jobs:
+  remediate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Apply non-breaking security updates
+        run: npm audit fix
+      - name: Verify full dependency audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm audit --json > "$RUNNER_TEMP/audit.json" || true
+          node - "$RUNNER_TEMP/audit.json" <<'NODE'
+          const fs = require("node:fs");
+          const report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const counts = report.metadata?.vulnerabilities;
+          if (!counts) throw new Error("npm audit returned no vulnerability summary");
+          console.log("POST_FIX_AUDIT", JSON.stringify(counts));
+          for (const name of ["critical", "high", "moderate", "low"]) {
+            if ((counts[name] || 0) > 0) {
+              console.error("REMAINING_ADVISORIES", name, counts[name]);
+              process.exitCode = 1;
+            }
+          }
+          NODE
+      - name: Verify dependency tree is installable
+        run: npm ci
+      - name: Run typecheck, lint, unit tests and production build
+        run: npm run check
+      - name: Run complete Playwright suite
+        run: npm run test:e2e
+      - name: Commit the verified lockfile update
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          if git diff --cached --quiet; then
+            echo "No dependency files changed; refusing to create an empty remediation commit."
+            exit 1
+          fi
+          git commit -m "chore(deps): remediate development dependency advisories"
+          git push origin HEAD:fix/pdf-export-print-metadata
