@@ -335,9 +335,13 @@ async function printPdf(
   page: Page,
   opts: {
     format?: 'A4' | 'Letter' | 'A3' | 'Legal';
+    width?: string;
+    height?: string;
     landscape?: boolean;
     images?: Record<string, Buffer>;
     printBackground?: boolean;
+    /** Exercise Chromium's automatic print headers/footers as a regression gate. */
+    displayHeaderFooter?: boolean;
   } = {},
 ): Promise<Buffer> {
   // Read the LIVE preview DOM so printed output reflects in-preview edits.
@@ -347,11 +351,13 @@ async function printPdf(
   // page 1 of the print output). Also strip loading="lazy" from <img> tags:
   // lazy images are not fetched before page.pdf() runs, so they never get
   // embedded as XObjects in the printed output.
-  const docHtml = srcdoc
+  const withoutTitle = opts.displayHeaderFooter
+    ? srcdoc
+    : srcdoc.replace(/<title>[\s\S]*?<\/title>/i, '');
+  const docHtml = withoutTitle
     .replace(/<style>\s*body \{ position: relative; \}[\s\S]*?<\/style>/g, '')
     .replace(/<div class="pdf-page-guides"[^>]*>[\s\S]*?<\/div>/g, '')
     .replace(/<style>\s*\.doc \.body[\s\S]*?<\/style>/g, '')
-    .replace(/<title>[\s\S]*?<\/title>/i, '')
     .replace(/\s+loading="lazy"/gi, '');
 
   // Serve the document and test images over a real HTTP server. Chromium's
@@ -405,9 +411,13 @@ async function printPdf(
   const pdfPath = join(tmpdir(), `pdf-studio-print-${Date.now()}.pdf`);
   await printPage.pdf({
     path: pdfPath,
-    format: opts.format ?? 'A4',
+    format: opts.width && opts.height ? undefined : opts.format ?? 'A4',
+    width: opts.width,
+    height: opts.height,
     landscape: opts.landscape ?? false,
     printBackground: opts.printBackground ?? true,
+    displayHeaderFooter: opts.displayHeaderFooter ?? false,
+    preferCSSPageSize: true,
   });
   await printPage.close();
   server.close();
@@ -580,6 +590,127 @@ test.describe('PDF Studio', () => {
     await assertPreviewNotBlank(page);
   });
 
+  test('wrapped rich HTML title headings appear once in preview and printed PDF', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    const title = 'Wrapped Heading Title';
+    await pasteHtml(
+      page,
+      '<div class="report"><div class="content">'
+      + '<h1>Wrapped Heading Title</h1>'
+      + '<p>Intro paragraph stays in the document.</p>'
+      + '<h2>Quarterly Research &amp; Product Report</h2>'
+      + '<p>Section body text.</p>'
+      + '</div></div>',
+    );
+
+    const preview = page.frameLocator(PREVIEW_FRAME);
+    await expect(preview.locator('.doc-title')).toHaveText(title, { timeout: 15_000 });
+    await expect(preview.locator('.doc .body h1')).toHaveCount(0);
+    await expect(preview.locator('.doc .body h2')).toHaveText('Quarterly Research & Product Report');
+    await expect(preview.locator('.doc .body')).toContainText('Intro paragraph stays in the document.');
+    await expect(preview.locator('.doc .body')).not.toContainText('<h1>');
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ').replace(/\\s+/g, ' ');
+    expect(text.split(title)).toHaveLength(2);
+    expect(text).toContain('Quarterly Research & Product Report');
+    expect(text).toContain('Section body text.');
+    expect(text).not.toContain('<h1>');
+  });
+
+  test('document templates apply coherent page, font and accent presets', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Preset test\n\nA short document to style.');
+
+    const template = page.getByRole('combobox', { name: 'Document template' });
+    await expect(template).toHaveValue('professional');
+    const preview = page.frameLocator(PREVIEW_FRAME);
+
+    await page.getByRole('button', { name: 'Browse templates' }).click();
+    const gallery = page.getByRole('dialog', { name: 'Browse templates' });
+    await expect(gallery).toBeVisible();
+    await gallery.getByRole('button', { name: 'Use template Academic' }).click();
+    await expect(gallery).toBeHidden();
+    await expect(template).toHaveValue('academic');
+    await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
+      .toContain('Georgia');
+    await expect.poll(async () => preview.locator('.doc-title').evaluate(el => getComputedStyle(el).color))
+      .toBe('rgb(30, 58, 138)');
+    await expect(page.getByRole('combobox', { name: 'Orientation' })).toHaveValue('portrait');
+    await expect(page.getByRole('combobox', { name: 'Margin' })).toHaveValue('24');
+
+    await page.getByRole('button', { name: 'Browse templates' }).click();
+    await page.getByRole('dialog', { name: 'Browse templates' }).getByRole('button', { name: 'Use template Technical' }).click();
+    await expect(template).toHaveValue('technical');
+    await expect.poll(async () => preview.locator('.doc').evaluate(el => getComputedStyle(el).fontFamily))
+      .toContain('Consolas');
+    await expect.poll(async () => preview.locator('.doc-title').evaluate(el => getComputedStyle(el).color))
+      .toBe('rgb(15, 118, 110)');
+  });
+
+  test('AI diagram generation fills a reviewable Mermaid draft without auto-inserting it', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Diagram notes\n\nThe generated diagram is inserted only after review.');
+
+    await page.route('**/functions/v1/chat', route => route.fulfill({
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'X-Model-Used': 'mock-model',
+        'X-Model-Name': 'Mock Model',
+      },
+      body: 'data: {"choices":[{"delta":{"content":"flowchart LR\\n  A[Request] --> B[Approved]"}}]}\n\n'
+        + 'data: [DONE]\n\n',
+    }));
+
+    await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await dialog.getByRole('textbox', { name: 'Diagram description' }).fill('Show a request moving to approval.');
+    await dialog.getByRole('button', { name: 'Generate with AI' }).click();
+    await expect(dialog).toBeVisible();
+
+    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
+    await expect(source).toHaveValue(/A\[Request\] --> B\[Approved\]/, { timeout: 15_000 });
+    const fence = String.fromCharCode(96).repeat(3);
+    expect(await editor(page).inputValue()).not.toContain(fence + 'mermaid');
+
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    await expect.poll(async () => (await editor(page).inputValue()).includes(fence + 'mermaid')).toBe(true);
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body img')).toHaveCount(1, { timeout: 15_000 });
+  });
+
+  test('diagram builder validates Mermaid source before inserting a diagram', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Diagram document\n\nDiagram goes below.');
+
+    await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await expect(dialog).toBeVisible();
+    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
+    await source.fill('this is definitely not a Mermaid diagram');
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog.getByRole('alert')).toContainText('syntax is invalid');
+    expect(await editor(page).inputValue()).not.toContain('definitely not a Mermaid');
+
+    await source.fill('flowchart LR\n  A[Draft] --> B[Approved]');
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    const fence = String.fromCharCode(96).repeat(3);
+    await expect.poll(async () => (await editor(page).inputValue()).includes(fence + 'mermaid')).toBe(true);
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body img')).toHaveCount(1, { timeout: 15_000 });
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ');
+    expect(text).toContain('Diagram document');
+  });
+
   test('inline and display LaTeX render in the preview and the printed PDF', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
@@ -748,6 +879,9 @@ test.describe('PDF Studio', () => {
     await openPdfStudio(page);
 
     await page.getByRole('button', { name: 'Add diagram' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add diagram' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Insert diagram' }).click();
 
     await expect(async () => {
       const html = await previewHtml(page);
@@ -1596,6 +1730,103 @@ test.describe('PDF Studio', () => {
     await page.getByRole('combobox', { name: 'Page' }).selectOption('A4');
   });
 
+  test('custom page dimensions stay aligned between preview and print CSS', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Custom paper\n\nContent for custom dimensions.');
+    await page.getByRole('combobox', { name: 'Page' }).selectOption('custom');
+
+    await page.getByRole('spinbutton', { name: 'Custom page width (mm)' }).fill('180');
+    await page.getByRole('spinbutton', { name: 'Custom page height (mm)' }).fill('250');
+    await expect(async () => {
+      const width = await page.evaluate(() => {
+        const el = document.querySelector('.rounded-md.bg-white');
+        return el ? (el as HTMLElement).style.width : '';
+      });
+      expect(width).toBe('180mm');
+      const css = (await page.frameLocator(PREVIEW_FRAME).locator('head style').allTextContents()).join('\n');
+      expect(css).toContain('@page { size: 180mm 250mm; margin: 0; }');
+    }).toPass({ timeout: 15_000 });
+
+    await page.getByRole('combobox', { name: 'Orientation' }).selectOption('landscape');
+    await expect(async () => {
+      const width = await page.evaluate(() => {
+        const el = document.querySelector('.rounded-md.bg-white');
+        return el ? (el as HTMLElement).style.width : '';
+      });
+      expect(width).toBe('250mm');
+      const css = (await page.frameLocator(PREVIEW_FRAME).locator('head style').allTextContents()).join('\n');
+      expect(css).toContain('@page { size: 250mm 180mm; margin: 0; }');
+    }).toPass({ timeout: 15_000 });
+
+    const pdf = await printPdf(page);
+    const analysis = await analyzePdf(pdf);
+    expect(analysis.pages[0].sizePt.width).toBeCloseTo(250 * MM_TO_PT, 0);
+    expect(analysis.pages[0].sizePt.height).toBeCloseTo(180 * MM_TO_PT, 0);
+  });
+
+  test('AI enhancement rejects a stale draft when the source changes while generation is running', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Original Document\n\nOriginal wording.');
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('.doc .body p')).toContainText('Original wording.');
+
+    let release!: () => void;
+    const responseGate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/functions/v1/chat', async route => {
+      await responseGate;
+      await route.fulfill({
+        status: 200,
+        headers: { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+        body: 'data: {"choices":[{"delta":{"content":"# Stale AI Draft\\n\\nGenerated from the old source."}}]}\n\n'
+          + 'data: [DONE]\n\n',
+      });
+    });
+
+    await page.getByRole('button', { name: 'Improve with AI' }).click();
+    await expect(page.getByRole('button', { name: 'Improving…' })).toBeVisible({ timeout: 10_000 });
+    // Edit in the WYSIWYG iframe, whose Markdown serialization is debounced.
+    await replaceElementContents(
+      page.frameLocator(PREVIEW_FRAME).locator('.doc .body p'),
+      'These new edits must not be overwritten.',
+    );
+    release();
+
+    await expect(page.getByRole('button', { name: 'Improving…' })).toBeHidden({ timeout: 15_000 });
+    await expect(editor(page)).toHaveValue(/These new edits must not be overwritten/);
+    await expect(page.getByRole('dialog', { name: 'Review AI changes' })).toHaveCount(0);
+  });
+
+  test('AI enhancement returns a reviewable draft and only changes the document after Apply', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    await editor(page).fill('# Original Document\n\nThis are a rough draft.');
+
+    await page.route('**/functions/v1/chat', route => route.fulfill({
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache',
+        'X-Model-Used': 'mock-model',
+        'X-Model-Name': 'Mock Model',
+      },
+      body: 'data: {"choices":[{"delta":{"content":"# Improved Document\\n\\nThis is a polished draft."}}]}\n\n'
+        + 'data: [DONE]\n\n',
+    }));
+
+    await page.getByRole('combobox', { name: 'AI improvement type' }).selectOption('proofread');
+    await page.getByRole('button', { name: 'Improve with AI' }).click();
+
+    const dialog = page.getByRole('dialog', { name: 'Review AI changes' });
+    await expect(dialog).toBeVisible({ timeout: 15_000 });
+    await expect(dialog.getByRole('textbox', { name: 'AI revised document' })).toHaveValue(/This is a polished draft/);
+    expect(await editor(page).inputValue()).toContain('This are a rough draft.');
+
+    await dialog.getByRole('button', { name: 'Apply improvements' }).click();
+    await expect.poll(async () => editor(page).inputValue()).toContain('This is a polished draft.');
+    expect(await editor(page).inputValue()).not.toContain('This are a rough draft.');
+  });
+
   // ── Phase B.1: WYSIWYG editor acceptance ───────────────────────────────
 
   test('B1: no Download PDF button — Print is the only PDF output action', async ({ page, app }) => {
@@ -1929,6 +2160,77 @@ test.describe('PDF Studio', () => {
     expect(text).not.toContain('Download PDF');
   });
 
+  test('standalone copied citation counters render as clean source attributions', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill([
+      '# Climate sources',
+      '',
+      'Important reporting update.',
+      '',
+      'globalreporting.org+1',
+      '',
+      'Securities and Exchange Board of India+3',
+      '',
+      'files.sciencebasedtargets.org+1',
+      '',
+      'Google Cloud Documentation+2',
+      '',
+      'The arithmetic stays 1+1 and ordinary prose is unchanged.',
+      '',
+      '```text',
+      'example.org+2',
+      '```',
+    ].join('\n'));
+
+    await expect(async () => {
+      const html = await previewHtml(page);
+      expect(html).toContain('<strong>Source:</strong> globalreporting.org');
+      expect(html).toContain('<strong>Source:</strong> Securities and Exchange Board of India');
+      expect(html).not.toContain('globalreporting.org+1');
+      expect(html).toContain('example.org+2');
+      expect(html).not.toContain('Securities and Exchange Board of India+3');
+      expect(html).toContain('The arithmetic stays 1+1');
+      expect(html).toContain('<strong>Source:</strong> Google Cloud Documentation');
+    }).toPass({ timeout: 15_000 });
+
+    const buffer = await printPdf(page);
+    const text = (await extractPdfText(buffer)).join(' ');
+    // Chromium's PDF text extractor can add positional spaces between separate
+    // bold/regular runs and can split a long domain label at a line wrap.
+    const normalizedPdfText = text.replace(/\s+/g, ' ');
+    expect(normalizedPdfText).toContain('Source: globalreporting.org');
+    expect(normalizedPdfText).toContain('Source: Securities and Exchange Board of India');
+    expect(normalizedPdfText).toContain('sciencebasedtargets.org');
+    expect(normalizedPdfText).toContain('Source: Google Cloud Documentation');
+    expect(text).toContain('The arithmetic stays 1+1');
+    expect(text).toContain('example.org+2'); // source-like strings in code remain literal
+  });
+
+  test('browser title, URL, date and page counters are suppressed from printed PDFs', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+
+    await editor(page).fill('## Header-Free Print\n\nOnly the document body should be visible.');
+    await expect(page.frameLocator(PREVIEW_FRAME).locator('body')).toContainText('Header-Free Print', { timeout: 15_000 });
+    await page.locator(PREVIEW_FRAME).evaluate((frame) => {
+      const doc = (frame as HTMLIFrameElement).contentDocument;
+      if (doc) doc.title = 'Unwanted Browser Header Title';
+    });
+
+    // Explicitly ask Chromium to generate its automatic header/footer. A zero
+    // @page margin must suppress the browser's title, URL, date and page count.
+    const buffer = await printPdf(page, { displayHeaderFooter: true });
+    const text = (await extractPdfText(buffer)).join(' ');
+    expect(text).toContain('Header-Free Print');
+    expect(text).toContain('Only the document body should be visible.');
+    expect(text).not.toContain('Unwanted Browser Header Title');
+    expect(text).not.toContain('127.0.0.1');
+    expect(text).not.toContain('1/1');
+    expect(text).not.toContain('1 of 1');
+  });
+
   test('B1: printed text is selectable and searchable (vector, not raster)', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
@@ -1965,6 +2267,28 @@ test.describe('PDF Studio', () => {
     await assertPreviewNotBlank(page);
   });
 
+  test('table header rows repeat when a table continues onto the next printed page', async ({ page, app }) => {
+    await app.open();
+    await openPdfStudio(page);
+    const rows = Array.from({ length: 85 }, (_, index) =>
+      '| Metric ' + (index + 1) + ' | A detailed description for row ' + (index + 1) + ' that keeps the table readable | Reviewed |',
+    ).join('\n');
+    await editor(page).fill(
+      '# Multi-page table\n\n'
+      + '| Metric | Description | Status |\n'
+      + '| --- | --- | --- |\n'
+      + rows,
+    );
+
+    const pdf = await printPdf(page);
+    const pages = await extractPdfText(pdf);
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages[0]).toContain('Metric');
+    expect(pages[1]).toContain('Metric');
+    expect(pages[1]).toContain('Description');
+    expect(pages[1]).toContain('Status');
+  });
+
   test('B1: A4 and Letter print output have correct page sizes', async ({ page, app }) => {
     await app.open();
     await openPdfStudio(page);
@@ -1978,7 +2302,8 @@ test.describe('PDF Studio', () => {
       expectPageSizePt(p.sizePt.height, A4_PT.height);
     }
 
-    const letter = await printPdf(page, { format: 'Letter' });
+    await page.getByRole('combobox', { name: 'Page' }).selectOption('letter');
+    const letter = await printPdf(page);
     const letterAnalysis = await analyzePdf(letter);
     const letterW = 8.5 * 72;
     const letterH = 11 * 72;

@@ -1,6 +1,8 @@
 import { renderMarkdownToHtml, escapeHtml, decodeHtmlEntities, stripClipboardFragmentMarkers } from './exportPdf';
+import { parseFragment, serialize } from 'parse5';
+import type { DefaultTreeAdapterTypes as P5 } from 'parse5';
 
-export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal';
+export type PdfPage = 'a4' | 'letter' | 'a3' | 'legal' | 'custom';
 export type PdfFont = 'sans' | 'serif' | 'mono';
 
 export interface PdfTemplate {
@@ -12,6 +14,9 @@ export interface PdfTemplate {
   accent: string;
   /** Page orientation. Defaults to portrait when omitted. */
   orientation?: 'portrait' | 'landscape';
+  /** Custom paper dimensions in millimetres (used only when page is custom). */
+  widthMm?: number;
+  heightMm?: number;
   title?: string;
   subtitle?: string;
   footer?: string;
@@ -28,6 +33,7 @@ export const PDF_PAGES: { id: PdfPage; label: string }[] = [
   { id: 'letter', label: 'Letter' },
   { id: 'a3', label: 'A3' },
   { id: 'legal', label: 'Legal' },
+  { id: 'custom', label: 'Custom' },
 ];
 
 const FONT_STACK: Record<PdfFont, string> = {
@@ -37,16 +43,30 @@ const FONT_STACK: Record<PdfFont, string> = {
 };
 
 export function buildDocumentCss(t: PdfTemplate): string {
-  const PAGE_SIZES: Record<PdfPage, string> = {
+  const PAGE_SIZES: Record<Exclude<PdfPage, 'custom'>, string> = {
     a4: 'A4',
     letter: '8.5in 11in',
     a3: 'A3',
     legal: '8.5in 14in',
   };
-  const size = PAGE_SIZES[t.page];
-  const orient = t.orientation === 'landscape' ? ' landscape' : '';
+  const orient = t.page !== 'custom' && t.orientation === 'landscape' ? ' landscape' : '';
+  const size = t.page === 'custom'
+    ? t.orientation === 'landscape'
+      ? `${clampPageDimension(t.heightMm, 297)}mm ${clampPageDimension(t.widthMm, 210)}mm`
+      : `${clampPageDimension(t.widthMm, 210)}mm ${clampPageDimension(t.heightMm, 297)}mm`
+    : PAGE_SIZES[t.page];
   return `
-@page { size: ${size}${orient}; margin: ${t.margin}mm; }
+@page { size: ${size}${orient}; margin: 0; }
+/* Browser-generated print headers/footers (title, URL, date and page count)
+   are suppressed by the zero page margin. Keep the document's chosen margin
+   inside the printable page instead, and repeat it on fragmented pages. */
+@media print {
+  .doc {
+    padding: ${t.margin}mm;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+}
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body {
@@ -93,15 +113,16 @@ export async function buildDocumentBodyHtml(
   lang = 'en',
 ): Promise<string> {
   const title = (template.title || 'Document').replace(/\s+/g, ' ').trim();
-  const body = (markdown || '').trim();
+  // Trim blank lines only; leading indentation can be meaningful Markdown code.
+  const body = (markdown || '').replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
   const header =
     `<h1 class="doc-title">${escapeHtml(title)}</h1>` +
     (template.subtitle ? `<p class="doc-subtitle">${escapeHtml(template.subtitle)}</p>` : '') +
     `<div class="doc-rule"></div>`;
-  const renderedBody = body ? await renderMarkdownToHtml(body) : '';
+  const renderedBody = body.trim() ? await renderMarkdownToHtml(body) : '';
   // Drop a leading H1 that repeats the title so the title is never printed
   // twice at the top of the document.
-  const content = body ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
+  const content = body.trim() ? `<div class="body">${stripLeadingTitleHeading(renderedBody, title)}</div>` : '';
   const footer = template.footer
     ? `<div class="doc-footer">${escapeHtml(template.footer)}</div>`
     : '';
@@ -139,8 +160,8 @@ export function documentFilename(title: string, ext = 'pdf'): string {
  * (pointer-events: none, aria-hidden) and does not alter document content;
  * the printed/PDF output never receives it.
  */
-export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number, orientation: 'portrait' | 'landscape' = 'portrait'): string {
-  const dims = pageDimsMm(page, orientation);
+export function withPreviewPageGuides(html: string, page: PdfPage, marginMm: number, orientation: 'portrait' | 'landscape' = 'portrait', custom?: { width: number; height: number }): string {
+  const dims = pageDimsMm(page, orientation, custom);
   const contentHeightMm = dims.height - 2 * marginMm;
   const intervalPx = Math.round(contentHeightMm * (96 / 25.4));
   const guide = `<style>
@@ -192,12 +213,60 @@ function normalizeForCompare(s: string): string {
 function stripLeadingTitleHeading(bodyHtml: string, title: string): string {
   const normalizedTitle = normalizeForCompare(title);
   if (!normalizedTitle) return bodyHtml;
-  // The title block already renders the title, so a leading heading that
-  // repeats it (h1 from `#`, h2 from `##`, etc.) would duplicate it at the
-  // top of the document. Strip any matching leading heading level.
-  const m = bodyHtml.match(/^\s*<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
-  if (!m || normalizeForCompare(m[1]) !== normalizedTitle) return bodyHtml;
-  return bodyHtml.slice(m[0].length).replace(/^\s+/, '');
+
+  type HtmlNode = {
+    nodeName: string;
+    tagName?: string;
+    value?: string;
+    childNodes?: HtmlNode[];
+  };
+
+  // Parse instead of relying on an anchored regex: copied web/Word content
+  // commonly wraps the first heading in one or more layout containers.
+  const fragment = parseFragment(bodyHtml) as unknown as HtmlNode;
+  const structuralWrappers = new Set(['div', 'main', 'section', 'article', 'header', 'footer']);
+
+  const textContent = (node: HtmlNode): string => {
+    if (node.nodeName === '#text') return node.value ?? '';
+    return (node.childNodes ?? []).map(textContent).join('');
+  };
+
+  const hasVisibleContent = (node: HtmlNode): boolean => {
+    if (node.nodeName === '#text') return Boolean((node.value ?? '').trim());
+    if (node.nodeName === '#comment') return false;
+    const tag = (node.tagName ?? '').toLowerCase();
+    if (['img', 'svg', 'canvas', 'video', 'audio', 'iframe', 'object', 'embed', 'hr'].includes(tag)) return true;
+    if (tag === 'br' || tag === 'wbr') return false;
+    return (node.childNodes ?? []).some(hasVisibleContent);
+  };
+
+  const firstMeaningfulNode = (
+    parent: HtmlNode,
+  ): { parent: HtmlNode; index: number; node: HtmlNode } | null => {
+    const children = parent.childNodes ?? [];
+    for (let index = 0; index < children.length; index++) {
+      const node = children[index];
+      if (node.nodeName === '#comment' || !hasVisibleContent(node)) continue;
+      const tag = (node.tagName ?? '').toLowerCase();
+      if (structuralWrappers.has(tag)) {
+        const nested = firstMeaningfulNode(node);
+        if (nested) return nested;
+        continue;
+      }
+      return { parent, index, node };
+    }
+    return null;
+  };
+
+  const first = firstMeaningfulNode(fragment);
+  const tag = (first?.node.tagName ?? '').toLowerCase();
+  if (!first || !/^h[1-6]$/.test(tag)) return bodyHtml;
+  if (normalizeForCompare(textContent(first.node)) !== normalizedTitle) return bodyHtml;
+
+  first.parent.childNodes?.splice(first.index, 1);
+  // The fragment is still a parse5 DocumentFragment; the narrower local node
+  // shape above is used only for safe traversal and mutation.
+  return serialize(fragment as unknown as P5.DocumentFragment);
 }
 
 /**
@@ -211,27 +280,51 @@ function truncateWords(s: string, max: number): string {
 }
 
 /**
- * Derive a document title from its content when the user leaves the title
- * blank: the first markdown heading, then the first HTML heading, then the
- * first non-empty line, truncated to a readable length.
- *
- * Pasted HTML (ChatGPT/web/Word copy, possibly wrapped in clipboard fragment
- * markers) is handled carefully so raw markup never becomes the visible title:
- *   - The first HTML heading's *text* is used — not the raw markup — so
- *     adjacent elements never concatenate without separation.
- *   - HTML entities are decoded (`&amp;` → `&`) so the title never shows
- *     encoded markup.
- *   - Truncation happens on a word boundary, never mid-word.
+ * Remove fenced and indented code from title candidates. Markdown-looking
+ * headings inside examples are content, not document titles.
+ */
+function stripCodeBlocksForTitle(markdown: string): string {
+  const kept: string[] = [];
+  const tick = String.fromCharCode(96);
+  let fence: { char: string; length: number } | null = null;
+
+  for (const line of markdown.split('\n')) {
+    const rest = line.replace(/^ {0,3}/, '');
+    const marker = rest.match(new RegExp('^(' + tick + '{3,}|~{3,})'))?.[1] ?? null;
+
+    if (fence) {
+      if (marker && marker[0] === fence.char && marker.length >= fence.length) fence = null;
+      continue;
+    }
+    if (marker) {
+      fence = { char: marker[0], length: marker.length };
+      continue;
+    }
+    if (/^(?: {4,}|\t)/.test(line)) continue;
+    kept.push(line);
+  }
+
+  // HTML comments and code-like elements can contain apparent heading tags too.
+  return kept.join('\n')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(pre|script|style|textarea|template|code)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+}
+
+/**
+ * Derive a document title from content while ignoring headings inside code
+ * samples. Pasted HTML and clipboard fragment markers are supported.
  */
 export function deriveTitle(markdown: string, fallback = 'Document'): string {
-  const text = (markdown || '').trim();
-  if (!text) return fallback;
+  // Preserve leading whitespace: it distinguishes indented Markdown code blocks.
+  const text = markdown || '';
+  if (!text.trim()) return fallback;
 
-  // Candidate sources, best first: markdown heading → HTML heading → first line.
-  const mdHeading = text.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
   const markerStripped = stripClipboardFragmentMarkers(text);
-  const htmlHeading = markerStripped.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
-  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? text.split('\n').find(l => l.trim()) ?? '';
+  const titleSource = stripCodeBlocksForTitle(markerStripped);
+  // Candidate sources, best first: markdown heading → HTML heading → first line.
+  const mdHeading = titleSource.match(/^\s{0,3}#{1,6}\s+(.+)$/m);
+  const htmlHeading = titleSource.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+  const candidate = mdHeading?.[1] ?? htmlHeading?.[1] ?? titleSource.split('\n').find(l => l.trim()) ?? '';
 
   const clean = decodeHtmlEntities(candidate)
     // Strip any remaining tags/comments. Tags become spaces so adjacent
@@ -239,12 +332,11 @@ export function deriveTitle(markdown: string, fallback = 'Document'): string {
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<\/?[a-zA-Z][^>]*>/g, ' ')
     // Drop markdown emphasis/heading markers that leaked into the candidate.
-    .replace(/[#*_`>]+/g, ' ')
+    .replace(/[#*_\x60>]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return clean ? truncateWords(clean, 80) : fallback;
 }
-
 // ── Mermaid diagrams ──────────────────────────────────────────────────────────
 const MERMAID_RE = /```mermaid\s*\n([\s\S]*?)```/g;
 
@@ -303,16 +395,28 @@ export async function replaceMermaidBlocks(markdown: string): Promise<string> {
 // ── Real PDF file generation ──────────────────────────────────────────────────
 
 /** Physical page dimensions in millimetres (portrait). */
-export const PAGE_DIMS_MM: Record<PdfPage, { width: number; height: number }> = {
+export const PAGE_DIMS_MM: Record<Exclude<PdfPage, 'custom'>, { width: number; height: number }> = {
   a4: { width: 210, height: 297 },
   letter: { width: 215.9, height: 279.4 },
   a3: { width: 297, height: 420 },
   legal: { width: 215.9, height: 355.6 },
 };
 
+/** Clamp a user-provided physical dimension to a printer-friendly range. */
+function clampPageDimension(value: number | undefined, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.round(Math.min(1000, Math.max(100, value as number)) * 10) / 10;
+}
+
 /** Effective page dimensions (mm) for a page size and orientation. */
-export function pageDimsMm(page: PdfPage, orientation: 'portrait' | 'landscape') {
-  const dims = PAGE_DIMS_MM[page];
+export function pageDimsMm(
+  page: PdfPage,
+  orientation: 'portrait' | 'landscape',
+  custom?: { width: number; height: number },
+) {
+  const dims = page === 'custom'
+    ? { width: clampPageDimension(custom?.width, 210), height: clampPageDimension(custom?.height, 297) }
+    : PAGE_DIMS_MM[page];
   return orientation === 'landscape'
     ? { width: dims.height, height: dims.width }
     : dims;

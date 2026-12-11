@@ -134,10 +134,11 @@ const SANITIZE_SCHEMA = {
 };
 
 const PRINT_CSS = `
-@page { size: A4; margin: 16mm 14mm; }
+@page { size: A4; margin: 0; }
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 body { margin: 0; color: #1a1a1a; background: #fff; font: 11pt/1.6 system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans Devanagari', 'Nirmala UI', Mangal, Arial, sans-serif; overflow-wrap: anywhere; }
+.print-document { padding: 16mm 14mm; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 h1 { font-size: 20pt; margin: 0 0 4pt; line-height: 1.25; }
 .meta { color: #666; font-size: 9pt; margin: 0 0 14pt; padding-bottom: 8pt; border-bottom: 1px solid #ddd; }
 .msg { margin: 0 0 12pt; }
@@ -499,6 +500,65 @@ function preSanitizeHtml(html: string): string {
   return sanitizeTableHeaderContrast(sanitized);
 }
 
+/**
+ * Normalize standalone source-count suffixes copied from AI/web chat citations.
+ * A suffix such as +1 or +3 is a collapsed source-group counter, not part of
+ * the source label. Preserve the readable label as an explicit attribution.
+ *
+ * This is deliberately conservative: code fences, blockquotes, lists, headings,
+ * tables, inline code and ordinary sentences are not rewritten. It only changes
+ * the rendered export; the editor's pasted source remains untouched.
+ */
+export function normalizeStandaloneSourceCountArtifacts(markdown: string): string {
+  const lines = String(markdown ?? '').split('\n');
+  const backtick = String.fromCharCode(96);
+  let fence: { char: string; length: number } | null = null;
+
+  return lines.map((line) => {
+    const leading = line.match(/^\s{0,3}/)?.[0] ?? '';
+    const rest = line.slice(leading.length);
+    let fenceMarker: string | null = null;
+    if (rest.startsWith(backtick)) {
+      let count = 0;
+      while (rest[count] === backtick) count++;
+      if (count >= 3) fenceMarker = backtick.repeat(count);
+    } else {
+      fenceMarker = rest.match(/^~{3,}/)?.[0] ?? null;
+    }
+
+    if (fence) {
+      if (fenceMarker && fenceMarker[0] === fence.char && fenceMarker.length >= fence.length) {
+        fence = null;
+      }
+      return line;
+    }
+    if (fenceMarker) {
+      fence = { char: fenceMarker[0], length: fenceMarker.length };
+      return line;
+    }
+
+    // Markdown indented code blocks (four spaces or a tab) are literal code too.
+    if (/^(?: {4,}|\t)/.test(line)) return line;
+
+    const match = line.match(/^(\s{0,3})([^\n]{2,120}?)\s*\+([1-9]\d?)\s*$/);
+    if (!match) return line;
+    const indent = match[1];
+    const label = match[2].trim();
+    if (!label || /^[#>*+|-]/.test(label) || /^\d+[.)]/.test(label) ||
+        label.includes(backtick) || label.includes('<') || label.includes('>')) return line;
+
+    const isDomain = /^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\.?$/i.test(label);
+    const words = label.split(/\s+/);
+    const connectors = new Set(['and', 'of', 'the', 'for', 'in', 'on', 'at', 'to', 'by']);
+    const isTitleCasedSource = words.length >= 3 && words.length <= 12 &&
+      words.every((word) => connectors.has(word.toLowerCase()) ||
+        /^[A-Z][\p{L}\p{N}'’&().-]*$/u.test(word));
+
+    if (!isDomain && !isTitleCasedSource) return line;
+    return indent + '**Source:** ' + label;
+  }).join('\n');
+}
+
 export async function renderMarkdownToHtml(markdown: string): Promise<string> {
   // Only the server renderer and KaTeX are loaded on demand; the rest is already in the app bundle.
   const [{ renderToStaticMarkup }, { default: rehypeKatex }, { default: katex }] = await Promise.all([
@@ -514,7 +574,8 @@ export async function renderMarkdownToHtml(markdown: string): Promise<string> {
   // Ensure HTML blocks (from ChatGPT/web paste) don't swallow subsequent
   // markdown content (tables, images, lists) by inserting blank lines after
   // block-level closing tags.
-  const withBreaks = ensureHtmlBlockBreaks(markdown);
+  const cleanSourceAttributions = normalizeStandaloneSourceCountArtifacts(markdown);
+  const withBreaks = ensureHtmlBlockBreaks(cleanSourceAttributions);
   const preSanitized = preSanitizeHtml(withBreaks);
   // GFM task lists (`- [ ]`) are normalized to visible checkbox characters so
   // the checkbox survives rendering and the WYSIWYG DOM→markdown round-trip.
@@ -591,7 +652,7 @@ export async function buildPrintableHtml(
   }
   const date = (opts.now ?? new Date()).toISOString().slice(0, 10);
   const css = opts.katexCssUrl ? `<link rel="stylesheet" href="${escapeHtml(opts.katexCssUrl)}">` : '';
-  return `<!doctype html><html lang="${escapeHtml(opts.lang ?? 'en')}"><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title>${css}<style>${PRINT_CSS}</style></head><body><h1>${escapeHtml(heading)}</h1><p class="meta">Solo AI · ${date}</p>${sections.join('')}</body></html>`;
+  return `<!doctype html><html lang="${escapeHtml(opts.lang ?? 'en')}"><head><meta charset="utf-8"><title>${escapeHtml(heading)}</title>${css}<style>${PRINT_CSS}</style></head><body><main class="print-document"><h1>${escapeHtml(heading)}</h1><p class="meta">Solo AI · ${date}</p>${sections.join('')}</main></body></html>`;
 }
 
 /**

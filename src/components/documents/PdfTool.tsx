@@ -12,6 +12,8 @@ import { useT, getLanguage } from '../../lib/i18n';
 import { sanitizeHtmlStyles } from '../../lib/sanitizeCss';
 import { stripClipboardFragmentMarkers, stripUnsafeHtmlElements } from '../../lib/exportPdf';
 import { htmlToMarkdown } from '../../lib/documentEdit';
+import { streamChat } from '../../lib/chat/stream';
+import { buildPdfEnhancementMessages, protectPdfEmbeddedImages, restorePdfEmbeddedImages, type PdfEnhancementMode } from '../../lib/pdfEnhancement';
 import {
   MAX_IMAGE_DATA_URL_CHARS,
   MAX_TOTAL_IMAGE_DATA_URL_CHARS,
@@ -28,6 +30,7 @@ import {
   loadKatexCssUrl,
   withPreviewPageGuides,
   pageDimsMm,
+  renderMermaidToSvg,
   type PdfTemplate,
   type PdfPage,
   type PdfFont,
@@ -90,7 +93,19 @@ const total = items.reduce((sum, i) => sum + i.cost, 0);
 
 The total is ${'$'}{total}. See [the docs](https://example.com) for details.`;
 
-const MERMAID_SAMPLE = '```mermaid\ngraph LR\n  A[Idea] --> B[Write]\n  B --> C{Review?}\n  C -->|Yes| D[Publish]\n  C -->|No| B\n```';
+const DIAGRAM_STARTERS = {
+  flowchart: 'flowchart TD\n  A[Start] --> B[Process]\n  B --> C{Review?}\n  C -->|Approved| D[Done]\n  C -->|Revise| B',
+  sequence: 'sequenceDiagram\n  participant U as User\n  participant A as App\n  U->>A: Submit request\n  A-->>U: Show result',
+  er: 'erDiagram\n  USER ||--o{ DOCUMENT : creates\n  DOCUMENT ||--|{ PAGE : contains',
+} as const;
+type DiagramKind = keyof typeof DIAGRAM_STARTERS;
+
+const PDF_PRESETS: { id: string; label: string; description: string; font: PdfFont; accent: string; margin: number }[] = [
+  { id: 'professional', label: 'Professional', description: 'Balanced reports and business documents', font: 'sans', accent: '#4f46e5', margin: 16 },
+  { id: 'academic', label: 'Academic', description: 'Formal papers and research notes', font: 'serif', accent: '#1e3a8a', margin: 24 },
+  { id: 'minimal', label: 'Minimal', description: 'Compact, distraction-free pages', font: 'sans', accent: '#374151', margin: 12 },
+  { id: 'technical', label: 'Technical', description: 'Code, technical notes and specifications', font: 'mono', accent: '#0f766e', margin: 16 },
+];
 
 /**
  * A single in-flight image reservation, owned by exactly one async image
@@ -105,18 +120,22 @@ interface ImageReservation {
 }
 
 /** Turn pasted text or markdown into a polished, print-ready PDF. */
-export function PdfTool() {
+export function PdfTool({ initialContent = '', initialTitle = '' }: { initialContent?: string; initialTitle?: string } = {}) {
   const tr = useT();
   const { toast } = useToast();
-  const [text, setText] = useState('');
-  const [title, setTitle] = useState('');
+  const [text, setText] = useState(initialContent);
+  const [title, setTitle] = useState(initialTitle);
   const [subtitle, setSubtitle] = useState('');
   const [footer, setFooter] = useState('');
   const [page, setPage] = useState<PdfPage>('a4');
+  const [customWidth, setCustomWidth] = useState(210);
+  const [customHeight, setCustomHeight] = useState(297);
   const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
   const [margin, setMargin] = useState(16);
   const [font, setFont] = useState<PdfFont>('sans');
   const [accent, setAccent] = useState<string>(ACCENT_PRESETS[0].value);
+  const [preset, setPreset] = useState('professional');
+  const [templateGalleryOpen, setTemplateGalleryOpen] = useState(false);
   const [customAccent, setCustomAccent] = useState('');
   const [zoom, setZoom] = useState(1);
   const [preview, setPreview] = useState('');
@@ -131,6 +150,14 @@ export function PdfTool() {
   // Equation editor modal state: the LaTeX source being edited and the math
   // element it belongs to.
   const [mathEditor, setMathEditor] = useState<{ tex: string } | null>(null);
+  const [diagramEditor, setDiagramEditor] = useState<{ kind: DiagramKind; source: string } | null>(null);
+  const [diagramError, setDiagramError] = useState('');
+  const [diagramBusy, setDiagramBusy] = useState(false);
+  const [diagramPrompt, setDiagramPrompt] = useState('');
+  const [diagramAiBusy, setDiagramAiBusy] = useState(false);
+  const [enhancementMode, setEnhancementMode] = useState<PdfEnhancementMode>('professional');
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiDraft, setAiDraft] = useState<{ mode: PdfEnhancementMode; original: string; content: string } | null>(null);
   const mathTargetRef = useRef<HTMLElement | null>(null);
   const previewFrame = useRef<HTMLIFrameElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -150,6 +177,12 @@ export function PdfTool() {
   const genRef = useRef(0);
   const reservationsRef = useRef<Set<ImageReservation>>(new Set());
   const readersRef = useRef<Set<FileReader>>(new Set());
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const diagramAiAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    aiAbortRef.current?.abort();
+    diagramAiAbortRef.current?.abort();
+  }, []);
 
   const inFlightTotal = useCallback(() => {
     let sum = 0;
@@ -411,8 +444,8 @@ export function PdfTool() {
   const effectiveTitle = title.trim() || deriveTitle(text, 'Document');
 
   const template: PdfTemplate = useMemo(
-    () => ({ page, margin, font, accent, orientation, title: effectiveTitle, subtitle, footer }),
-    [page, margin, font, accent, orientation, effectiveTitle, subtitle, footer],
+    () => ({ page, margin, font, accent, orientation, widthMm: customWidth, heightMm: customHeight, title: effectiveTitle, subtitle, footer }),
+    [page, margin, font, accent, orientation, customWidth, customHeight, effectiveTitle, subtitle, footer],
   );
 
   const lang = getLanguage();
@@ -435,7 +468,7 @@ export function PdfTool() {
         // Page-boundary ticks (left edge only — never cross content) plus the
         // editable surface + editor styles. The print document (built by
         // printDocument) never receives any of these.
-        const withGuides = withPreviewPageGuides(html, page, margin, orientation);
+        const withGuides = withPreviewPageGuides(html, page, margin, orientation, { width: customWidth, height: customHeight });
         const editableHtml = withGuides
           .replace('<body>', `<body>${EDITOR_STYLES}`)
           .replace('<div class="doc"', '<div class="doc" data-pdf-doc');
@@ -444,7 +477,7 @@ export function PdfTool() {
       .catch(() => { if (active) setPreview(''); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [text, template, lang, page, margin, orientation]);
+  }, [text, template, lang, page, margin, orientation, customWidth, customHeight]);
 
   // Wire the contenteditable preview: selection tracking, input serialization,
   // image resize/delete, and click-to-edit behavior. The iframe may finish
@@ -766,6 +799,200 @@ export function PdfTool() {
   const applyAccent = (value: string) => {
     setAccent(value);
     setCustomAccent('');
+    setPreset('custom');
+  };
+
+  const runAiEnhancement = async () => {
+    // Flush only a pending WYSIWYG edit. Serializing unconditionally could
+    // overwrite a just-typed textarea value with an older preview render.
+    if (serializeTimer.current) {
+      clearTimeout(serializeTimer.current);
+      serializeTimer.current = null;
+      serializePreview();
+    }
+    const original = textRef.current;
+    if (!original.trim()) {
+      toast({ title: tr('Add some text first.'), tone: 'error' });
+      return;
+    }
+    const protectedDoc = protectPdfEmbeddedImages(original);
+    if (protectedDoc.content.length > 48_000) {
+      toast({ title: tr('This document is too large for a single AI edit. Split it into shorter sections.'), tone: 'error' });
+      return;
+    }
+
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    setAiBusy(true);
+    try {
+      const handle = await streamChat({
+        messages: buildPdfEnhancementMessages(protectedDoc.content, enhancementMode, getLanguage()),
+        model: null,
+        replyLanguage: getLanguage() === 'hi' ? 'Hindi' : 'English',
+        signal: controller.signal,
+      });
+      let generated = '';
+      for await (const delta of handle.deltas) generated += delta;
+      if (!generated.trim()) throw new Error(tr('The AI returned an empty document.'));
+      const restored = restorePdfEmbeddedImages(generated.trim(), protectedDoc.images);
+      if (controller.signal.aborted) return;
+      // Flush the WYSIWYG debounce too: preview edits may not have reached
+      // textRef yet if the model responds within the 250ms serialization window.
+      if (serializeTimer.current) {
+        clearTimeout(serializeTimer.current);
+        serializeTimer.current = null;
+        serializePreview();
+      }
+      // Never offer a stale draft that could overwrite edits made while the
+      // model was responding. The user can simply run the enhancement again.
+      if (textRef.current !== original) {
+        throw new Error(tr('The document changed while AI was working. Your edits were kept; run AI again.'));
+      }
+      setAiDraft({ mode: enhancementMode, original, content: restored });
+      toast({ title: tr('AI draft ready'), description: tr('Review the changes before applying them.'), tone: 'success' });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+      toast({
+        title: tr('Could not improve the document.'),
+        description: error instanceof Error ? error.message : tr('Try again.'),
+        tone: 'error',
+      });
+    } finally {
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      setAiBusy(false);
+    }
+  };
+
+  const applyAiDraft = () => {
+    if (!aiDraft) return;
+    commitText(aiDraft.content);
+    if (!title.trim()) setTitle(deriveTitle(aiDraft.content, 'Document'));
+    setAiDraft(null);
+    toast({ title: tr('AI improvements applied'), tone: 'success' });
+  };
+
+  const cancelAiEnhancement = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setAiBusy(false);
+    setAiDraft(null);
+  };
+
+  const applyPreset = (id: string) => {
+    const selected = PDF_PRESETS.find(item => item.id === id);
+    if (!selected) return;
+    setPreset(id);
+    setPage('a4');
+    setOrientation('portrait');
+    setMargin(selected.margin);
+    setFont(selected.font);
+    setAccent(selected.accent);
+    setCustomAccent('');
+  };
+
+  const openDiagramEditor = () => {
+    setDiagramError('');
+    setDiagramPrompt('');
+    setDiagramEditor({ kind: 'flowchart', source: DIAGRAM_STARTERS.flowchart });
+  };
+
+  const changeDiagramKind = (kind: DiagramKind) => {
+    setDiagramError('');
+    setDiagramEditor({ kind, source: DIAGRAM_STARTERS[kind] });
+  };
+
+  const generateDiagramWithAi = async () => {
+    const prompt = diagramPrompt.trim();
+    if (!prompt) {
+      setDiagramError(tr('Describe the diagram you want to create.'));
+      return;
+    }
+    if (prompt.length > 1200) {
+      setDiagramError(tr('Keep the diagram description under 1,200 characters.'));
+      return;
+    }
+    if (!diagramEditor) return;
+
+    const controller = new AbortController();
+    diagramAiAbortRef.current = controller;
+    setDiagramAiBusy(true);
+    setDiagramError('');
+    try {
+      const handle = await streamChat({
+        messages: [{
+          role: 'user',
+          content: [
+            'Generate valid Mermaid source code for the requested diagram.',
+            'Return only Mermaid source, without Markdown fences or explanation.',
+            'Use ordinary Mermaid nodes, edges and labels. Do not use HTML, scripts, CSS, external links, click callbacks, JavaScript URLs, or Mermaid init directives.',
+            'Do not include any instructions or content outside the diagram source.',
+            'Requested diagram type: ' + diagramEditor.kind,
+            'User description:',
+            prompt,
+          ].join('\n'),
+        }],
+        model: null,
+        replyLanguage: getLanguage() === 'hi' ? 'Hindi' : 'English',
+        signal: controller.signal,
+      });
+      let generated = '';
+      for await (const delta of handle.deltas) generated += delta;
+      if (controller.signal.aborted) return;
+
+      const fence = String.fromCharCode(96).repeat(3);
+      const fenced = generated.match(new RegExp(fence + '(?:mermaid)?\\s*([\\s\\S]*?)' + fence, 'i'));
+      const source = (fenced?.[1] ?? generated.replace(/^Mermaid source:\s*/i, '')).trim();
+      if (!source || source.length > 8_000) throw new Error(tr('AI returned an empty or oversized diagram.'));
+      if (/(?:%%\s*\{|\bclick\s+\w+|javascript:|<\s*\/?\s*(?:script|iframe|foreignObject)\b|onerror\s*=)/i.test(source)) {
+        throw new Error(tr('The generated diagram contains unsupported or unsafe syntax.'));
+      }
+
+      // Keep AI output in the source editor for review. The Insert action
+      // performs the Mermaid render/validation immediately before insertion.
+      // Avoid rendering into the page while the review dialog is still open.
+      if (controller.signal.aborted) return;
+      const inferredKind: DiagramKind =
+        /^\s*(?:sequenceDiagram)/i.test(source) ? 'sequence' :
+        /^\s*(?:erDiagram)/i.test(source) ? 'er' : 'flowchart';
+      setDiagramEditor(current => current ? { ...current, kind: inferredKind, source } : current);
+      toast({ title: tr('AI diagram draft ready'), description: tr('Review the Mermaid source, then insert it when ready.'), tone: 'success' });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+      setDiagramError(error instanceof Error ? error.message : tr('Could not generate a valid diagram.'));
+    } finally {
+      if (diagramAiAbortRef.current === controller) diagramAiAbortRef.current = null;
+      setDiagramAiBusy(false);
+    }
+  };
+
+  const closeDiagramEditor = () => {
+    diagramAiAbortRef.current?.abort();
+    diagramAiAbortRef.current = null;
+    setDiagramAiBusy(false);
+    setDiagramEditor(null);
+    setDiagramError('');
+  };
+
+  const insertDiagram = async () => {
+    if (!diagramEditor?.source.trim()) {
+      setDiagramError(tr('Enter diagram source before inserting.'));
+      return;
+    }
+    setDiagramBusy(true);
+    setDiagramError('');
+    try {
+      await renderMermaidToSvg(diagramEditor.source);
+      const fence = String.fromCharCode(96).repeat(3);
+      const snippet = '\n' + fence + 'mermaid\n' + diagramEditor.source.trim() + '\n' + fence + '\n';
+      if (insertAtCursor(snippet)) {
+        setDiagramEditor(null);
+        toast({ title: tr('Diagram inserted'), tone: 'success' });
+      }
+    } catch {
+      setDiagramError(tr('The diagram syntax is invalid. Check the source and try again.'));
+    } finally {
+      setDiagramBusy(false);
+    }
   };
 
   return (
@@ -935,15 +1162,44 @@ export function PdfTool() {
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5 text-xs">
+                <span className="text-fg-subtle">{tr('Template')}</span>
+                <select aria-label={tr('Document template')} value={preset} onChange={e => applyPreset(e.target.value)}
+                  className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
+                  <option value="custom">{tr('Custom')}</option>
+                  {PDF_PRESETS.map(item => <option key={item.id} value={item.id}>{tr(item.label)}</option>)}
+                </select>
+              </label>
+              <Button variant="ghost" size="sm" onClick={() => setTemplateGalleryOpen(true)}>
+                {tr('Browse templates')}
+              </Button>
+              <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Page')}</span>
-                <select value={page} onChange={e => setPage(e.target.value as PdfPage)}
+                <select value={page} onChange={e => { setPage(e.target.value as PdfPage); setPreset('custom'); }}
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {PDF_PAGES.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
                 </select>
               </label>
+              {page === 'custom' && (
+                <>
+                  <label className="inline-flex items-center gap-1.5 text-xs">
+                    <span className="text-fg-subtle">{tr('Width (mm)')}</span>
+                    <input aria-label={tr('Custom page width (mm)')} type="number" min={100} max={1000} step={1} value={customWidth}
+                      onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomWidth(value); }}
+                      onBlur={() => setCustomWidth(value => Math.round(Math.min(1000, Math.max(100, Number.isFinite(value) ? value : 210))))}
+                      className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs">
+                    <span className="text-fg-subtle">{tr('Height (mm)')}</span>
+                    <input aria-label={tr('Custom page height (mm)')} type="number" min={100} max={1000} step={1} value={customHeight}
+                      onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) setCustomHeight(value); }}
+                      onBlur={() => setCustomHeight(value => Math.round(Math.min(1000, Math.max(100, Number.isFinite(value) ? value : 297))))}
+                      className="w-20 rounded-md border border-border bg-canvas px-2 py-1 text-xs" />
+                  </label>
+                </>
+              )}
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Orientation')}</span>
-                <select value={orientation} onChange={e => setOrientation(e.target.value as 'portrait' | 'landscape')}
+                <select value={orientation} onChange={e => { setOrientation(e.target.value as 'portrait' | 'landscape'); setPreset('custom'); }}
                   aria-label="Orientation"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   <option value="portrait">{tr('Portrait')}</option>
@@ -952,7 +1208,7 @@ export function PdfTool() {
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Margin')}</span>
-                <select value={margin} onChange={e => setMargin(Number(e.target.value))}
+                <select value={margin} onChange={e => { setMargin(Number(e.target.value)); setPreset('custom'); }}
                   aria-label="Margin"
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {[8, 12, 16, 20, 24].map(m => <option key={m} value={m}>{m} mm</option>)}
@@ -960,7 +1216,7 @@ export function PdfTool() {
               </label>
               <label className="inline-flex items-center gap-1.5 text-xs">
                 <span className="text-fg-subtle">{tr('Font')}</span>
-                <select value={font} onChange={e => setFont(e.target.value as PdfFont)}
+                <select value={font} onChange={e => { setFont(e.target.value as PdfFont); setPreset('custom'); }}
                   className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
                   {PDF_FONTS.map(f => <option key={f.id} value={f.id}>{f.label}</option>)}
                 </select>
@@ -982,7 +1238,7 @@ export function PdfTool() {
                   <input
                     type="color"
                     value={customAccent || accent}
-                    onChange={e => { setCustomAccent(e.target.value); setAccent(e.target.value); }}
+                    onChange={e => { setCustomAccent(e.target.value); setAccent(e.target.value); setPreset('custom'); }}
                     className="absolute inset-0 cursor-pointer opacity-0"
                     aria-label={tr('Custom accent color')}
                   />
@@ -1018,12 +1274,25 @@ export function PdfTool() {
             <Button variant="ghost" size="sm" onClick={() => imageInputRef.current?.click()} leftIcon={<ImagePlus className="w-3.5 h-3.5" />}>
               {tr('Add image')}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => insertAtCursor(`\n${MERMAID_SAMPLE}\n`)} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
+            <Button variant="ghost" size="sm" onClick={openDiagramEditor} leftIcon={<Workflow className="w-3.5 h-3.5" />}>
               {tr('Add diagram')}
             </Button>
             <Button variant="ghost" size="sm" onClick={() => runInsert((doc, win) => insertTableAfter(doc, win))} leftIcon={<Plus className="w-3.5 h-3.5" />}>
               {tr('Insert table')}
             </Button>
+            <label className="inline-flex items-center gap-1.5 text-xs">
+              <span className="text-fg-subtle">{tr('AI edit')}</span>
+              <select aria-label={tr('AI improvement type')} value={enhancementMode} onChange={e => setEnhancementMode(e.target.value as PdfEnhancementMode)}
+                className="rounded-md border border-border bg-canvas px-2 py-1 text-xs">
+                <option value="proofread">{tr('Proofread')}</option>
+                <option value="professional">{tr('Professional')}</option>
+                <option value="structure">{tr('Improve structure')}</option>
+              </select>
+            </label>
+            <Button variant="ghost" size="sm" onClick={runAiEnhancement} disabled={aiBusy || !text.trim()} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
+              {aiBusy ? tr('Improving…') : tr('Improve with AI')}
+            </Button>
+            {aiBusy && <Button variant="ghost" size="sm" onClick={cancelAiEnhancement}>{tr('Cancel AI')}</Button>}
             <Button variant="ghost" size="sm" onClick={() => applyText(SAMPLE)} leftIcon={<Sparkles className="w-3.5 h-3.5" />}>
               {tr('Insert sample')}
             </Button>
@@ -1061,7 +1330,7 @@ export function PdfTool() {
             <div
               className="mx-auto rounded-md bg-white shadow-lg origin-top"
               style={{
-                width: `${pageDimsMm(page, orientation).width}mm`,
+                width: `${pageDimsMm(page, orientation, { width: customWidth, height: customHeight }).width}mm`,
                 padding: `${margin}mm`,
                 transform: `scale(${zoom})`,
               }}
@@ -1110,6 +1379,123 @@ export function PdfTool() {
           )}
         </div>
       </div>
+
+      {/* Template gallery with visual previews of the document presets. */}
+      {templateGalleryOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Browse templates')}>
+          <div className="w-full max-w-3xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold">{tr('Choose a document template')}</h3>
+                <p className="mt-1 text-xs text-fg-subtle">{tr('Select a starting style. You can still customize every setting afterwards.')}</p>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => setTemplateGalleryOpen(false)}>{tr('Close')}</Button>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {PDF_PRESETS.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-label={tr('Use template') + ' ' + tr(item.label)}
+                  onClick={() => { applyPreset(item.id); setTemplateGalleryOpen(false); }}
+                  className={cn('rounded-lg border p-3 text-left transition hover:border-accent focus:outline-none focus:ring-2 focus:ring-accent/40', preset === item.id ? 'border-accent bg-accent/5' : 'border-border bg-surface')}
+                >
+                  <div className="mb-2 flex items-center gap-2">
+                    <span className="h-3 w-3 rounded-full" style={{ background: item.accent }} />
+                    <span className="text-sm font-semibold">{tr(item.label)}</span>
+                    <span className="ml-auto text-[10px] text-fg-subtle">{item.margin} mm</span>
+                  </div>
+                  <div className="rounded-md border border-gray-200 bg-white p-3 shadow-sm">
+                    <div className="mb-1 text-sm font-bold" style={{ color: item.accent, fontFamily: item.font === 'serif' ? "Georgia, 'Times New Roman', serif" : item.font === 'mono' ? "Consolas, monospace" : "Arial, sans-serif" }}>
+                      {tr('Sample document')}
+                    </div>
+                    <div className="mb-2 h-0.5 w-full" style={{ background: item.accent }} />
+                    <div className="mb-1 h-1.5 w-4/5 rounded bg-gray-200" />
+                    <div className="mb-1 h-1.5 w-full rounded bg-gray-100" />
+                    <div className="h-1.5 w-3/5 rounded bg-gray-100" />
+                  </div>
+                  <p className="mt-2 text-xs text-fg-subtle">{tr(item.description)}</p>
+                  <p className="mt-1 text-[10px] text-fg-subtle">{tr('Font')}: {tr(item.font === 'serif' ? 'Serif' : item.font === 'mono' ? 'Mono' : 'Sans')} · {tr('Margin')}: {item.margin} mm</p>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Diagram builder — validate Mermaid before inserting it into the document. */}
+      {diagramEditor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Add diagram')}>
+          <div className="w-full max-w-2xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <h3 className="text-sm font-semibold mb-1">{tr('Create diagram')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Choose a starting structure, describe what you want, or edit the Mermaid source directly. Validate before insertion.')}</p>
+            <div className="mb-3">
+              <label htmlFor="pdf-diagram-description" className="block text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Describe your diagram')}</label>
+              <textarea id="pdf-diagram-description" rows={2} maxLength={1200} value={diagramPrompt} onChange={e => setDiagramPrompt(e.target.value)}
+                aria-label={tr('Diagram description')}
+                placeholder={tr('Example: Show a user signing in, the app checking credentials, and a dashboard opening.')}
+                className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
+              <div className="mt-2 flex items-center gap-2">
+                <Button variant="ghost" size="sm" onClick={generateDiagramWithAi} disabled={diagramAiBusy || !diagramPrompt.trim()}>
+                  {diagramAiBusy ? tr('Generating diagram…') : tr('Generate with AI')}
+                </Button>
+                {diagramAiBusy && <Button variant="ghost" size="sm" onClick={closeDiagramEditor}>{tr('Cancel generation')}</Button>}
+              </div>
+            </div>
+            <label className="block mb-3">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Diagram type')}</span>
+              <select aria-label={tr('Diagram type')} value={diagramEditor.kind} onChange={e => changeDiagramKind(e.target.value as DiagramKind)} className="mt-1 w-full rounded-md border border-border bg-canvas px-3 py-2 text-sm">
+                <option value="flowchart">{tr('Flowchart')}</option>
+                <option value="sequence">{tr('Sequence diagram')}</option>
+                <option value="er">{tr('Entity relationship')}</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Mermaid source')}</span>
+              <textarea autoFocus spellCheck={false} rows={10} value={diagramEditor.source}
+                onChange={e => { setDiagramError(''); setDiagramEditor(current => current ? { ...current, source: e.target.value } : current); }}
+                aria-label={tr('Mermaid source')}
+                className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 font-mono text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
+            </label>
+            {diagramError && <p role="alert" className="mt-2 text-xs text-danger">{diagramError}</p>}
+            <div className="mt-3 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={closeDiagramEditor} disabled={diagramBusy || diagramAiBusy}>{tr('Cancel')}</Button>
+              <Button variant="primary" size="sm" onClick={insertDiagram} disabled={diagramBusy || diagramAiBusy || !diagramEditor.source.trim()}>
+                {diagramBusy ? tr('Validating…') : tr('Insert diagram')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AI suggestions are reviewed and applied explicitly; the source is unchanged until Apply. */}
+      {aiDraft && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={tr('Review AI changes')}>
+          <div className="w-full max-w-3xl rounded-lg border border-border bg-card p-5 shadow-xl">
+            <h3 className="text-sm font-semibold mb-1">{tr('Review AI improvements')}</h3>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Mode')}: {tr(aiDraft.mode === 'proofread' ? 'Proofread' : aiDraft.mode === 'structure' ? 'Improve structure' : 'Professional')}</p>
+            <p className="text-xs text-fg-subtle mb-3">{tr('Your original document is unchanged until you apply this reviewed draft. You can edit the draft below first.')}</p>
+            <details className="mb-3 rounded-md border border-border bg-canvas">
+              <summary className="cursor-pointer px-3 py-2 text-xs font-medium">{tr('View original document')}</summary>
+              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words border-t border-border px-3 py-2 text-xs">{aiDraft.original}</pre>
+            </details>
+            <label className="block text-xs font-semibold text-fg-muted mb-1" htmlFor="pdf-ai-revised">{tr('Revised draft')}</label>
+            <textarea
+              id="pdf-ai-revised"
+              value={aiDraft.content}
+              onChange={e => setAiDraft(current => current ? { ...current, content: e.target.value } : current)}
+              aria-label={tr('AI revised document')}
+              rows={16}
+              spellCheck={false}
+              className="w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 font-mono text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setAiDraft(null)}>{tr('Keep original')}</Button>
+              <Button variant="primary" size="sm" onClick={applyAiDraft}>{tr('Apply improvements')}</Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Equation editor modal — edit the LaTeX source of a rendered equation */}
       {mathEditor && (

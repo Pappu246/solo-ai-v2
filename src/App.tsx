@@ -128,6 +128,7 @@ function Shell() {
 
   // ── UI state ───────────────────────────────────────────────────────────────
   const [view, setView] = useState<SidebarView>({ kind: 'chat' });
+  const [pdfDraft, setPdfDraft] = useState<{ content: string; title: string } | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem(SIDEBAR_KEY) === '1');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -298,7 +299,12 @@ function Shell() {
   const openMobileSidebar = useCallback(() => setMobileSidebarOpen(true), []);
   const openNewProjectDialog = useCallback(() => setProjectDialog({ open: true, project: null }), []);
   const openFilesView = useCallback(() => setView({ kind: 'files' }), []);
-  const openPdfView = useCallback(() => setView({ kind: 'pdf' }), []);
+  const openPdfView = useCallback(() => { setPdfDraft(null); setView({ kind: 'pdf' }); }, []);
+  const openActiveChatInPdfStudio = useCallback(() => {
+    const title = chat.activeConversation?.title ?? 'Chat';
+    setPdfDraft({ title, content: conversationToMarkdown(title, chat.messages) });
+    setView({ kind: 'pdf' });
+  }, [chat.activeConversation, chat.messages]);
   const openStudyView = useCallback(() => setView({ kind: 'study' }), []);
   const openMemoryView = useCallback(() => setView({ kind: 'memory' }), []);
   const openSearchPalette = useCallback(() => setSearchOpen(true), []);
@@ -312,7 +318,7 @@ function Shell() {
   const dataReady = Boolean(user) && chat.conversationsStatus === 'ready' && projectsCtl.status === 'ready';
   const applyRoute = useCallback((r: Route) => {
     if (r.kind === 'files') setView({ kind: 'files' });
-    else if (r.kind === 'pdf') setView({ kind: 'pdf' });
+    else if (r.kind === 'pdf') { setPdfDraft(null); setView({ kind: 'pdf' }); }
     else if (r.kind === 'study') setView({ kind: 'study' });
     else if (r.kind === 'memory') setView({ kind: 'memory' });
     else if (r.kind === 'project') { const p = projectsCtl.projects.find(x => x.id === r.id); if (p) openProject(p); else startNewChat(); }
@@ -399,6 +405,7 @@ function Shell() {
           disabled={chat.isGenerating}
           onExport={view.kind === 'chat' && chat.messages.length > 0 ? exportActiveChat : undefined}
           onExportPdf={view.kind === 'chat' && chat.messages.length > 0 ? exportActiveChatPdf : undefined}
+          onOpenPdfStudio={view.kind === 'chat' && chat.messages.length > 0 ? openActiveChatInPdfStudio : undefined}
         />
 
         {!online && (
@@ -414,7 +421,7 @@ function Shell() {
         )}
 
         {view.kind === 'pdf' && (
-          <LazyView><PdfTool /></LazyView>
+          <LazyView><PdfTool initialContent={pdfDraft?.content ?? ''} initialTitle={pdfDraft?.title ?? ''} /></LazyView>
         )}
 
         {view.kind === 'study' && (
