@@ -25,8 +25,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Apply non-breaking security updates
-        run: npm audit fix
+      - name: Use stable npm CLI and apply non-breaking security updates
+        run: |
+          npm install --global npm@10.9.4
+          node --version
+          npm --version
+          npm audit fix
       - name: Verify full dependency audit
         shell: bash
         run: |
