@@ -27,7 +27,7 @@ jobs:
           cache: npm
       - name: Pin patched development dependency versions
         run: |
-          npm install --global npm@10.9.4
+          npm install --global npm@11.21.3
           npm --version
           npm pkg set \
             'devDependencies.typescript-eslint=^8.75.0' \
