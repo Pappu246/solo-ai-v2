@@ -1454,7 +1454,7 @@ export function PdfTool({ initialContent = '', initialTitle = '' }: { initialCon
               <span className="text-[11px] font-semibold uppercase tracking-wide text-fg-subtle">{tr('Mermaid source')}</span>
               <textarea autoFocus spellCheck={false} rows={10} value={diagramEditor.source}
                 onChange={e => { setDiagramError(''); setDiagramEditor(current => current ? { ...current, source: e.target.value } : current); }}
-                aria-label={tr('Diagram source')}
+                aria-label={tr('Mermaid source')}
                 className="mt-1 w-full resize-y rounded-md border border-border bg-canvas px-3 py-2 font-mono text-xs leading-relaxed focus:outline-none focus:ring-1 focus:ring-accent" />
             </label>
             {diagramError && <p role="alert" className="mt-2 text-xs text-danger">{diagramError}</p>}
