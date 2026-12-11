@@ -674,7 +674,7 @@ test.describe('PDF Studio', () => {
     await dialog.getByRole('button', { name: 'Generate with AI' }).click();
     await expect(dialog).toBeVisible();
 
-    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
+    const source = dialog.getByRole('textbox', { name: 'Diagram source' });
     await expect(source).toHaveValue(/A\[Request\] --> B\[Approved\]/, { timeout: 15_000 });
     const fence = String.fromCharCode(96).repeat(3);
     expect(await editor(page).inputValue()).not.toContain(fence + 'mermaid');
