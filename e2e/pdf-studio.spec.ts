@@ -674,7 +674,7 @@ test.describe('PDF Studio', () => {
     await dialog.getByRole('button', { name: 'Generate with AI' }).click();
     await expect(dialog).toBeVisible();
 
-    const source = dialog.getByRole('textbox', { name: 'Diagram source' });
+    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
     await expect(source).toHaveValue(/A\[Request\] --> B\[Approved\]/, { timeout: 15_000 });
     const fence = String.fromCharCode(96).repeat(3);
     expect(await editor(page).inputValue()).not.toContain(fence + 'mermaid');
@@ -693,7 +693,7 @@ test.describe('PDF Studio', () => {
     await page.getByRole('button', { name: 'Add diagram' }).click();
     const dialog = page.getByRole('dialog', { name: 'Add diagram' });
     await expect(dialog).toBeVisible();
-    const source = dialog.getByRole('textbox', { name: 'Diagram source' });
+    const source = dialog.getByRole('textbox', { name: 'Mermaid source' });
     await source.fill('this is definitely not a Mermaid diagram');
     await dialog.getByRole('button', { name: 'Insert diagram' }).click();
     await expect(dialog.getByRole('alert')).toContainText('syntax is invalid');
