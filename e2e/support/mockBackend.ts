@@ -345,7 +345,7 @@ export class MockBackend {
 
   private async rpc(name: string, args: Row, user: { id: string } | null, json: (s: number, b: unknown) => Promise<void>) {
     if (!user) return json(401, { code: '42501', message: 'permission denied', details: null, hint: null });
-    const tokens = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(w => w.length >= 2);
+    const tokens = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
     if (name === 'match_file_chunks') {
       const words = ((args.p_words as string[]) ?? []).map(w => w.toLowerCase());
       const fileIds = new Set((args.p_file_ids as string[]) ?? []);

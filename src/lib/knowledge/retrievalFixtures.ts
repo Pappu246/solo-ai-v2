@@ -213,6 +213,21 @@ function buildFixtures(): RetrievalFixture[] {
     chunk(longB, 0, 'Deployment runbook rollback strategy part three. '.repeat(9)),
   ];
 
+  // 12 — short technical acronyms (AI / ML / SQL) must not be lost as stopwords.
+  const acronyms = makeFile('f-acronyms', 'technical-glossary.md');
+  const acronymCorpus = [
+    chunk(acronyms, 0, 'AI systems use ML models and SQL databases for retrieval.'),
+    chunk(acronyms, 1, 'Project planning notes cover milestones, owners and delivery dates.'),
+  ];
+
+  // 13 — punctuation-separated language identifiers are tokenized by the
+  // query extractor ("C++" → "c") and must remain searchable.
+  const cpp = makeFile('f-cpp', 'cpp-notes.md');
+  const cppCorpus = [
+    chunk(cpp, 0, 'C++ pointers refer to objects and support explicit memory management.'),
+    chunk(cpp, 1, 'Java classes define objects and interfaces.'),
+  ];
+
   return [
     {
       name: 'exact keyword hit',
@@ -302,6 +317,20 @@ function buildFixtures(): RetrievalFixture[] {
       files: [big],
       relevant: [chunkKey(bigCorpus[30])],
       charBudget: 2_000,
+    },
+    {
+      name: 'short technical acronyms survive query extraction',
+      query: 'AI ML SQL',
+      corpus: acronymCorpus,
+      files: [acronyms],
+      relevant: [chunkKey(acronymCorpus[0])],
+    },
+    {
+      name: 'punctuation-separated C++ identifier remains searchable',
+      query: 'C++ pointers',
+      corpus: cppCorpus,
+      files: [cpp],
+      relevant: [chunkKey(cppCorpus[0])],
     },
     {
       name: 'long context respects the budget and chunk cap',

@@ -17,6 +17,7 @@ import {
   enforceSourceDiversity,
   reciprocalRankFusion,
   rerankChunks,
+  SHORT_TECHNICAL_TERMS,
   type DenseRetriever,
 } from './hybrid';
 
@@ -50,7 +51,7 @@ export function extractKeywords(text: string, max = 12): string[] {
     .replace(/[`*_>#~]/g, ' ')
     .split(/[^\p{L}\p{N}]+/u);
   for (const w of words) {
-    if (w.length >= 3 && w.length <= 40 && !STOPWORDS.has(w) && !/^\d+$/.test(w)) {
+    if ((w.length >= 3 || SHORT_TECHNICAL_TERMS.has(w)) && w.length <= 40 && !STOPWORDS.has(w) && !/^\d+$/.test(w)) {
       seen.add(w);
       if (seen.size >= max) break;
     }
@@ -169,7 +170,7 @@ export async function retrieveKnowledge(input: RetrieveInput): Promise<Retrieved
   merged.push(...openingCandidates);
 
   // Stage: rerank (blend fused rank with query-term coverage / phrase match).
-  const reranked = rerankChunks(input.query, merged);
+  const reranked = rerankChunks(input.query, merged, keywords);
 
   // Rank: attached files first, then reranked score, then document order.
   const ranked = [...reranked].sort((a, b) =>

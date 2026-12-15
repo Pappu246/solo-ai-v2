@@ -125,6 +125,13 @@ describe('retriever helpers', () => {
     expect(extractKeywords('the the the')).toEqual([]);
   });
 
+  it('keeps short technical acronyms and language identifiers searchable', () => {
+    expect(extractKeywords('AI ML SQL')).toEqual(['ai', 'ml', 'sql']);
+    expect(extractKeywords('C++ pointers')).toEqual(['c', 'pointers']);
+    expect(extractKeywords('R language')).toEqual(['r', 'language']);
+    expect(extractKeywords('I am a')).toEqual([]);
+  });
+
   it('selects memories for the scope, highest importance first, within budget', () => {
     const mk = (over: Partial<Memory>): Memory => ({
       id: crypto.randomUUID(), user_id: 'u', project_id: null, type: 'fact', content: 'x', importance: 3, source: 'user',

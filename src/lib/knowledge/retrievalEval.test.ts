@@ -59,6 +59,8 @@ describe('fixture-driven pipeline evaluation', () => {
       'no keywords and no attachment → no context',
       'conflicting documents both surface for reconciliation',
       'large file: buried chunk is found within budget',
+      'short technical acronyms survive query extraction',
+      'punctuation-separated C++ identifier remains searchable',
       'long context respects the budget and chunk cap',
     ]);
   });

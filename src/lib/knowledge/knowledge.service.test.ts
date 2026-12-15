@@ -262,6 +262,69 @@ describe('knowledge retrieval', () => {
     expect(sources).toEqual([{ file_id: revenue.id, file_name: 'revenue.md', chunk_indexes: chunks.map(c => c.chunk_index) }]);
   });
 
+  it('reranks with the same stopword-filtered terms used by lexical retrieval', async () => {
+    const file: KnowledgeFile = {
+      id: 'file-rerank-stopwords',
+      user_id: ALICE.id,
+      project_id: null,
+      conversation_id: null,
+      name: 'ranking.txt',
+      mime_type: 'text/plain',
+      size: 100,
+      storage_path: `${ALICE.id}/file-rerank-stopwords/ranking.txt`,
+      status: 'ready',
+      error: null,
+      chunk_count: 2,
+      char_count: 100,
+      preview: null,
+      metadata: {},
+      created_at: '2026-12-04T00:00:00.000Z',
+      updated_at: '2026-12-04T00:00:00.000Z',
+    };
+    const relevant = {
+      file_id: file.id,
+      file_name: file.name,
+      chunk_index: 1,
+      content: 'Quarterly revenue grew after the product launch.',
+      rank: 0.5,
+    };
+    const fillerHeavy = {
+      file_id: file.id,
+      file_name: file.name,
+      chunk_index: 0,
+      content: 'What does the report say about the process?',
+      rank: 0.5,
+    };
+
+    const result = await retrieveKnowledge({
+      query: 'What does the report say about quarterly revenue?',
+      files: [file],
+      maxChunks: 1,
+      charBudget: 2000,
+      lexicalSearch: async () => [relevant],
+      denseSearch: {
+        name: 'fixture-dense',
+        search: async () => [{ chunk: fillerHeavy, score: 1 }],
+      },
+    });
+
+    expect(result.chunks).toHaveLength(1);
+    expect(result.chunks[0].chunk_index).toBe(1);
+  });
+
+  it('retrieves C++ notes through the normal file-chunk search path', async () => {
+    const cpp = await fileService.upload(
+      textFile('cpp-notes.txt', 'C++ pointers refer to objects and support explicit memory management.'),
+      { userId: ALICE.id },
+    );
+
+    const result = await retrieveKnowledge({ query: 'C++ pointers', files: [cpp] });
+
+    expect(result.chunks).toHaveLength(1);
+    expect(result.chunks[0].file_id).toBe(cpp.id);
+    expect(result.chunks[0].content).toContain('C++ pointers');
+  });
+
   it('sends no file context when nothing is relevant (never "all files")', async () => {
     const { revenue, recipes } = await seed();
     const res = await retrieveKnowledge({ query: 'Write a haiku about autumn leaves', files: [revenue, recipes] });
