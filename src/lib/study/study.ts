@@ -285,12 +285,33 @@ export async function requestSynthesis(req: SynthesisRequest, signal?: AbortSign
   return data.synthesis;
 }
 
-// ── Local history (newest first, per video + language) ─────────────────────
+// ── Local history (newest first, per account + video + language) ────────────
 
-const CACHE_KEY = 'solo-ai-study-packs';
+const LEGACY_CACHE_KEY = 'solo-ai-study-packs';
+const CACHE_KEY_PREFIX = 'solo-ai-study-packs:user:';
 const CACHE_LIMIT = 12;
 /** Only keep chunk prompt texts for entries up to this size (regeneration without refetch). */
 const MAX_STORED_CHUNK_CHARS = 250_000;
+
+function cacheStorageKey(userId: string | null | undefined): string | null {
+  if (typeof userId !== 'string' || !userId.trim()) return null;
+  return `${CACHE_KEY_PREFIX}${encodeURIComponent(userId)}`;
+}
+
+/**
+ * The old cache key had no account owner. It is unsafe to migrate that data to
+ * whichever account happens to sign in first, so remove it rather than guess.
+ */
+export function clearLegacyStudyCache(): void {
+  try { localStorage.removeItem(LEGACY_CACHE_KEY); } catch { /* unavailable storage */ }
+}
+
+/** Clear only one explicitly identified account's local Study history. */
+export function clearStudyCache(userId: string | null | undefined): void {
+  const key = cacheStorageKey(userId);
+  if (!key) return;
+  try { localStorage.removeItem(key); } catch { /* unavailable storage */ }
+}
 
 export function studyCacheKey(id: string, language: string): string {
   return `${id}:${language.toLowerCase()}`;
@@ -324,7 +345,6 @@ export function legacyCoverage(raw: LegacyCoverage | null): StudyCoverage {
     ? [{ start: raw.processedUntil, end: raw.processedUntil, segments: raw.totalSegments - raw.processedSegments, reason: 'legacy' as const }]
     : [];
   return {
-    // The old service cannot prove which parts the model actually used.
     status: raw && !raw.complete ? 'partial' : 'unverified',
     source: 'legacy',
     timed: true,
@@ -361,7 +381,7 @@ export function legacyEntry(videoId: string, pack: StudyPack, language: string, 
   };
 }
 
-/** Upgrade any stored record (v1 `{videoId, pack}` or v2) — invalid records are dropped. */
+/** Upgrade any stored record (v1 {videoId, pack} or v2) — invalid records are dropped. */
 function upgrade(item: unknown): StudyEntry | null {
   if (!item || typeof item !== 'object') return null;
   const r = item as Record<string, unknown>;
@@ -370,7 +390,7 @@ function upgrade(item: unknown): StudyEntry | null {
     const entry = r as unknown as StudyEntry;
     return { ...entry, chunks: Array.isArray(entry.chunks) ? entry.chunks : [], input: entry.input ?? {} };
   }
-  // v1 (PR #157): { videoId, pack } — language unknown, coverage unverified.
+  // v1 records are upgraded only when already stored under an authenticated account key.
   if (typeof r.videoId === 'string' && r.pack && typeof r.pack === 'object') {
     const pack = r.pack as StudyPack;
     if (!Array.isArray(pack.notes) || !Array.isArray(pack.quiz) || !Array.isArray(pack.flashcards)) return null;
@@ -379,9 +399,11 @@ function upgrade(item: unknown): StudyEntry | null {
   return null;
 }
 
-export function loadStudyCache(): StudyEntry[] {
+export function loadStudyCache(userId: string | null | undefined): StudyEntry[] {
+  const key = cacheStorageKey(userId);
+  if (!key) return [];
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -400,9 +422,11 @@ export function loadStudyCache(): StudyEntry[] {
   }
 }
 
-function writeCache(entries: StudyEntry[]): boolean {
+function writeCache(userId: string | null | undefined, entries: StudyEntry[]): boolean {
+  const key = cacheStorageKey(userId);
+  if (!key) return false;
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(entries));
+    localStorage.setItem(key, JSON.stringify(entries));
     return true;
   } catch {
     return false;
@@ -414,37 +438,38 @@ function writeCache(entries: StudyEntry[]): boolean {
  * (oldest first), then whole entries (oldest first). The newest entry always
  * survives with its guide, quiz and flashcards.
  */
-function saveStudyCache(entries: StudyEntry[]): StudyEntry[] {
+function saveStudyCache(userId: string | null | undefined, entries: StudyEntry[]): StudyEntry[] {
+  if (!cacheStorageKey(userId)) return [];
   let next = entries.slice(0, CACHE_LIMIT).map((e) => {
     const size = e.chunkTexts?.reduce((n, t) => n + t.length, 0) ?? 0;
     return size > MAX_STORED_CHUNK_CHARS ? { ...e, chunkTexts: undefined } : e;
   });
-  if (writeCache(next)) return next;
+  if (writeCache(userId, next)) return next;
   for (let i = next.length - 1; i >= 0; i--) {
     if (next[i].chunkTexts) {
       next = next.map((e, j) => (j === i ? { ...e, chunkTexts: undefined } : e));
-      if (writeCache(next)) return next;
+      if (writeCache(userId, next)) return next;
     }
   }
   while (next.length > 1) {
     next = next.slice(0, -1);
-    if (writeCache(next)) return next;
+    if (writeCache(userId, next)) return next;
   }
-  // Quota or private mode — the entry is still shown for this session.
   return next;
 }
 
-export function rememberStudyEntry(entry: StudyEntry): StudyEntry[] {
-  const rest = loadStudyCache().filter((e) => e.key !== entry.key);
-  return saveStudyCache([entry, ...rest]);
+export function rememberStudyEntry(userId: string | null | undefined, entry: StudyEntry): StudyEntry[] {
+  if (!cacheStorageKey(userId)) return [];
+  const rest = loadStudyCache(userId).filter((e) => e.key !== entry.key);
+  return saveStudyCache(userId, [entry, ...rest]);
 }
 
-export function forgetStudyEntry(key: string): StudyEntry[] {
-  const next = loadStudyCache().filter((e) => e.key !== key);
-  writeCache(next);
+export function forgetStudyEntry(userId: string | null | undefined, key: string): StudyEntry[] {
+  const next = loadStudyCache(userId).filter((e) => e.key !== key);
+  writeCache(userId, next);
   return next;
 }
 
-export function findStudyEntry(key: string): StudyEntry | null {
-  return loadStudyCache().find((e) => e.key === key) ?? null;
+export function findStudyEntry(userId: string | null | undefined, key: string): StudyEntry | null {
+  return loadStudyCache(userId).find((e) => e.key === key) ?? null;
 }

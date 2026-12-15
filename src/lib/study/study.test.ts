@@ -11,7 +11,7 @@ vi.mock('../supabase', () => ({
 }));
 
 import {
-  describeLink, findStudyEntry, forgetStudyEntry, hashText, legacyEntry, loadStudyCache, parseVideoId,
+  clearLegacyStudyCache, describeLink, findStudyEntry, forgetStudyEntry, hashText, legacyEntry, loadStudyCache, parseVideoId,
   rememberStudyEntry, requestChunkNotes, requestLegacyPack, requestTranscript, resetStudyProtocol, StudyError, studyCacheKey,
   studyErrorMessage, studyHeaders, studyProtocol, STUDY_FUNCTION_URL, watchUrl,
 } from './study';
@@ -197,6 +197,10 @@ describe('study requests', () => {
 });
 
 describe('study history cache', () => {
+  const USER_A = 'user-a';
+  const USER_B = 'user-b';
+  const storageKey = (userId: string) => `solo-ai-study-packs:user:${encodeURIComponent(userId)}`;
+
   beforeEach(() => localStorage.clear());
 
   const entry = (id: string, language = 'English', extra: Partial<StudyEntry> = {}): StudyEntry => ({
@@ -204,39 +208,54 @@ describe('study history cache', () => {
     ...extra,
   });
 
-  it('starts empty', () => {
-    expect(loadStudyCache()).toEqual([]);
+  it('starts empty and refuses to read without an account id', () => {
+    expect(loadStudyCache(USER_A)).toEqual([]);
+    localStorage.setItem(storageKey(USER_A), JSON.stringify([entry('dQw4w9WgXcQ')]));
+    expect(loadStudyCache(null)).toEqual([]);
+  });
+
+  it('isolates Study history across accounts sharing the same browser', () => {
+    rememberStudyEntry(USER_A, entry('dQw4w9WgXcQ'));
+    expect(loadStudyCache(USER_A)).toHaveLength(1);
+    expect(loadStudyCache(USER_B)).toEqual([]);
+  });
+
+  it('does not assign the old unscoped history to the first account that signs in', () => {
+    localStorage.setItem('solo-ai-study-packs', JSON.stringify([entry('dQw4w9WgXcQ')]));
+    expect(loadStudyCache(USER_A)).toEqual([]);
+    clearLegacyStudyCache();
+    expect(localStorage.getItem('solo-ai-study-packs')).toBeNull();
   });
 
   it('keys entries by video and language, newest first, without duplicates', () => {
-    rememberStudyEntry(entry('dQw4w9WgXcQ'));
-    rememberStudyEntry(entry('abc12345678'));
-    rememberStudyEntry(entry('dQw4w9WgXcQ', 'Hindi'));
-    expect(loadStudyCache().map((e) => e.key)).toEqual(['dQw4w9WgXcQ:hindi', 'abc12345678:english', 'dQw4w9WgXcQ:english']);
-    rememberStudyEntry(entry('dQw4w9WgXcQ'));
-    const keys = loadStudyCache().map((e) => e.key);
+    rememberStudyEntry(USER_A, entry('dQw4w9WgXcQ'));
+    rememberStudyEntry(USER_A, entry('abc12345678'));
+    rememberStudyEntry(USER_A, entry('dQw4w9WgXcQ', 'Hindi'));
+    expect(loadStudyCache(USER_A).map((e) => e.key)).toEqual(['dQw4w9WgXcQ:hindi', 'abc12345678:english', 'dQw4w9WgXcQ:english']);
+    rememberStudyEntry(USER_A, entry('dQw4w9WgXcQ'));
+    const keys = loadStudyCache(USER_A).map((e) => e.key);
     expect(keys[0]).toBe('dQw4w9WgXcQ:english');
     expect(keys.filter((k) => k === 'dQw4w9WgXcQ:english')).toHaveLength(1);
-    expect(findStudyEntry(studyCacheKey('dQw4w9WgXcQ', 'Hindi'))?.language).toBe('Hindi');
+    expect(findStudyEntry(USER_A, studyCacheKey('dQw4w9WgXcQ', 'Hindi'))?.language).toBe('Hindi');
   });
 
   it('keeps at most 12 entries', () => {
-    for (let i = 0; i < 15; i++) rememberStudyEntry(entry(`video${String(i).padStart(6, '0')}`));
-    expect(loadStudyCache()).toHaveLength(12);
+    for (let i = 0; i < 15; i++) rememberStudyEntry(USER_A, entry(`video${String(i).padStart(6, '0')}`));
+    expect(loadStudyCache(USER_A)).toHaveLength(12);
   });
 
   it('removes an entry by key', () => {
-    rememberStudyEntry(entry('dQw4w9WgXcQ'));
-    expect(forgetStudyEntry('dQw4w9WgXcQ:english')).toEqual([]);
-    expect(loadStudyCache()).toEqual([]);
+    rememberStudyEntry(USER_A, entry('dQw4w9WgXcQ'));
+    expect(forgetStudyEntry(USER_A, 'dQw4w9WgXcQ:english')).toEqual([]);
+    expect(loadStudyCache(USER_A)).toEqual([]);
   });
 
-  it('upgrades v1 cache records and marks their coverage unverified', () => {
-    localStorage.setItem('solo-ai-study-packs', JSON.stringify([{
+  it('upgrades v1 cache records only inside the owning account namespace', () => {
+    localStorage.setItem(storageKey(USER_A), JSON.stringify([{
       videoId: 'dQw4w9WgXcQ',
       pack: { title: 'Old', summary: 'S', notes: [{ heading: 'H', body: 'B', timestamp: 3 }], quiz: [{ question: 'q', options: ['a', 'b'], answerIndex: 5, explanation: '', timestamp: null }], flashcards: [] },
     }]));
-    const [e] = loadStudyCache();
+    const [e] = loadStudyCache(USER_A);
     expect(e.version).toBe(2);
     expect(e.title).toBe('Old');
     expect(e.coverage.status).toBe('unverified');
@@ -246,10 +265,10 @@ describe('study history cache', () => {
   });
 
   it('survives corrupt cache data', () => {
-    localStorage.setItem('solo-ai-study-packs', 'not json');
-    expect(loadStudyCache()).toEqual([]);
-    localStorage.setItem('solo-ai-study-packs', JSON.stringify([{ garbage: true }, null, { version: 2, key: 'x' }]));
-    expect(loadStudyCache()).toEqual([]);
+    localStorage.setItem(storageKey(USER_A), 'not json');
+    expect(loadStudyCache(USER_A)).toEqual([]);
+    localStorage.setItem(storageKey(USER_A), JSON.stringify([{ garbage: true }, null, { version: 2, key: 'x' }]));
+    expect(loadStudyCache(USER_A)).toEqual([]);
   });
 
   it('drops stored chunk texts before dropping entries when storage is full', () => {
@@ -261,12 +280,12 @@ describe('study history cache', () => {
       if (v.includes('xxxxxxxxxx')) throw new DOMException('full', 'QuotaExceededError');
       return original.call(this, k, v);
     });
-    const saved = rememberStudyEntry(big);
+    const saved = rememberStudyEntry(USER_A, big);
     spy.mockRestore();
     expect(calls).toBeGreaterThan(1);
     expect(saved).toHaveLength(1);
     expect(saved[0].chunkTexts).toBeUndefined();
-    expect(loadStudyCache()[0].guide.sections).toHaveLength(1);
+    expect(loadStudyCache(USER_A)[0].guide.sections).toHaveLength(1);
   });
 
   it('hashes imported transcripts to a stable key', () => {

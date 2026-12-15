@@ -1,0 +1,43 @@
+name: P0 Database Migration
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'supabase/migrations/**'
+      - 'scripts/test-p0-migration-postgres.sh'
+      - '.github/workflows/p0-database-migration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p0-chat-migration:
+    name: Replay chat schema and verify RLS
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: solo_ai_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d solo_ai_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+
+      - name: Replay migrations and verify schema, idempotency and row isolation
+        run: bash scripts/test-p0-migration-postgres.sh
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/solo_ai_test

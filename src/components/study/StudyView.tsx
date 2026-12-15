@@ -52,7 +52,7 @@ function sectionMarkdown(s: StudySection): string {
 }
 
 /** The Study view: YouTube link or imported transcript → full-coverage notes, quiz, flashcards. */
-export function StudyView() {
+export function StudyView({ userId }: { userId: string | null }) {
   const tr = useT();
   const appLanguage = useLanguage();
   const { toast } = useToast();
@@ -77,7 +77,7 @@ export function StudyView() {
   const inputRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { setHistory(loadStudyCache()); }, []);
+  useEffect(() => { setHistory(loadStudyCache(userId)); setEntry(null); setFromHistory(false); setAnswered({}); }, [userId]);
   // Notes language follows the app language whenever the app language changes.
   useEffect(() => { setNotesLanguage(appLanguage === 'hi' ? 'Hindi' : 'English'); }, [appLanguage]);
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -125,11 +125,11 @@ export function StudyView() {
       return;
     }
     const key = studyCacheKey(manual ? hashText(manualText) : videoId!, notesLanguage);
-    const cached = !opts.force ? findStudyEntry(key) : null;
+    const cached = !opts.force ? findStudyEntry(userId, key) : null;
     if (cached) {
       setError(null);
       show(cached, true);
-      setHistory(rememberStudyEntry({ ...cached, updatedAt: cached.updatedAt }));
+      setHistory(rememberStudyEntry(userId, { ...cached, updatedAt: cached.updatedAt }));
       return;
     }
     const controller = new AbortController();
@@ -146,7 +146,7 @@ export function StudyView() {
         signal: controller.signal,
         onProtocol: setBackend,
       });
-      setHistory(rememberStudyEntry(result));
+      setHistory(rememberStudyEntry(userId, result));
       show(result, false);
       if (result.coverage.source === 'legacy') setBackend(1);
       toast({
@@ -176,7 +176,7 @@ export function StudyView() {
     setRegenerating(label);
     try {
       const next = await regenerateChunks({ entry, chunkIndexes, signal: controller.signal });
-      setHistory(rememberStudyEntry(next));
+      setHistory(rememberStudyEntry(userId, next));
       // Only replace what is on screen if it is still the entry that was regenerated.
       setEntry((current) => (current && current.key === entry.key && current.createdAt === entry.createdAt ? next : current));
       toast({ title: label === 'missing' ? tr('Missing parts processed') : tr('Section regenerated'), tone: 'success' });
@@ -209,7 +209,7 @@ export function StudyView() {
   };
 
   const removeEntry = (key: string) => {
-    setHistory(forgetStudyEntry(key));
+    setHistory(forgetStudyEntry(userId, key));
     if (entry?.key === key) setEntry(null);
   };
 
