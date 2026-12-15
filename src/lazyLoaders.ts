@@ -17,9 +17,17 @@ export const loaders = {
   projectDialog: () => import('./components/projects/ProjectDialog'),
 };
 
-/** Fetch every lazy chunk in the background once the page is idle. Failures are ignored. */
+/**
+ * Only prefetch the small overlays that are commonly opened from the chat shell.
+ * Heavy feature views (PDF, Study, Files, Projects, Memory, Live Voice) stay
+ * on-demand; eagerly warming every route defeats their code-splitting.
+ */
+const PREFETCH_KEYS = ['settings', 'search'] as const;
+
 export function prefetchLazyViews(): void {
-  const run = () => { for (const load of Object.values(loaders)) void load().catch(() => {}); };
+  const run = () => {
+    for (const key of PREFETCH_KEYS) void loaders[key]().catch(() => {});
+  };
   const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => void }).requestIdleCallback;
   if (idle) idle(run, { timeout: 4000 }); else window.setTimeout(run, 2000);
 }
